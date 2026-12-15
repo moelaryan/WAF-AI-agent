@@ -1,6 +1,6 @@
 import asyncio
 import unittest
-from datetime import date
+from datetime import date, timedelta
 
 import httpx
 
@@ -117,10 +117,17 @@ class CostTests(unittest.TestCase):
 
 class RetryDelayTests(unittest.TestCase):
     def test_headers(self):
-        self.assertEqual(retry_delay(httpx.Headers({"Retry-After": "7"}), 0), 7.0)
+        self.assertTrue(7 <= retry_delay(httpx.Headers({"Retry-After": "7"}), 0) < 8)
         self.assertEqual(retry_delay(httpx.Headers({"x-ms-user-quota-resets-after": "00:00:03"}), 0), 3.5)
         self.assertEqual(retry_delay(httpx.Headers({"Retry-After": "999"}), 0), 60.0)
         self.assertLessEqual(retry_delay(httpx.Headers(), 1), 5.0)
+
+    def test_cost_management_waits_for_longest_header(self):
+        headers = httpx.Headers({
+            "x-ms-ratelimit-microsoft.costmanagement-clienttype-retry-after": "30",
+            "x-ms-ratelimit-microsoft.costmanagement-entity-retry-after": "5",
+        })
+        self.assertTrue(30 <= retry_delay(headers, 0) < 31)
 
 
 class DedupeAndMergeTests(unittest.TestCase):
@@ -221,6 +228,18 @@ class ScanTests(unittest.TestCase):
             result = asyncio.run(run_scan([SUB], arm=FakeArm(fail_cost=True)))
         self.assertIsNone(result.cost)
         self.assertNotIn("spend_last_30_days", build_summary(result))
+
+    def test_reuses_recent_cost_when_query_fails(self):
+        with self.assertLogs("waf.scanner", level="ERROR"):
+            previous = asyncio.run(run_scan([SUB], arm=FakeArm()))
+        with self.assertLogs("waf.scanner", level="ERROR"):
+            result = asyncio.run(run_scan([SUB], arm=FakeArm(fail_cost=True), previous=previous))
+        self.assertEqual(result.cost.total, 12.5)
+        self.assertEqual(result.resource_costs, previous.resource_costs)
+        self.assertIn("Reused cost data", result.collectors[-1].notes)
+        previous.completed_at -= timedelta(days=2)
+        with self.assertLogs("waf.scanner", level="ERROR"):
+            self.assertIsNone(asyncio.run(run_scan([SUB], arm=FakeArm(fail_cost=True), previous=previous)).cost)
 
     def test_requires_subscriptions(self):
         with self.assertRaises(ValueError):

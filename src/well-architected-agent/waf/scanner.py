@@ -7,19 +7,20 @@ import logging
 import time
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, TypeVar
 
 from azure.core.credentials import TokenCredential
 
 from .arm import ArmClient
 from .collectors import CollectorOutput, ScanContext, advisor, aprl, cost, defender, rules
-from .collectors.inventory import collect_inventory
+from .collectors.inventory import Inventory, collect_inventory
 from .dedupe import find_duplicate
 from .models import PILLAR_ORDER, SEVERITY_RANK, CollectorStatus, Finding, ScanResult, Source
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T")
+COST_REUSE_WINDOW = timedelta(hours=24)
 
 FINDING_COLLECTORS: dict[str, Callable[[ArmClient, ScanContext], Awaitable[CollectorOutput]]] = {
     "Azure Advisor": advisor.collect,
@@ -82,7 +83,21 @@ def merge_findings(outputs: list[CollectorOutput], cost_by_resource: dict[str, f
     return sorted(merged, key=sort_key)
 
 
-async def run_scan(subscription_ids: list[str], credential: TokenCredential | None = None, arm: ArmClient | None = None) -> ScanResult:
+def reusable_cost(previous: ScanResult | None, subscription_ids: list[str], now: datetime) -> cost.CostData | None:
+    """Cost data from a recent previous scan of the same subscriptions, used when Cost Management fails."""
+    if previous is None or previous.cost is None or sorted(previous.subscription_ids) != sorted(subscription_ids):
+        return None
+    if now - previous.completed_at > COST_REUSE_WINDOW:
+        return None
+    return cost.CostData(summary=previous.cost, by_resource=dict(previous.resource_costs))
+
+
+async def run_scan(
+    subscription_ids: list[str],
+    credential: TokenCredential | None = None,
+    arm: ArmClient | None = None,
+    previous: ScanResult | None = None,
+) -> ScanResult:
     if not subscription_ids:
         raise ValueError("No subscription IDs configured to scan.")
     started_at = datetime.now(timezone.utc)
@@ -95,7 +110,8 @@ async def run_scan(subscription_ids: list[str], credential: TokenCredential | No
         arm = ArmClient(credential)
     try:
         inventory_status, inventory = await _timed("Resource inventory", lambda: collect_inventory(arm, subscription_ids))
-        context = ScanContext(subscription_ids=subscription_ids, resource_types=inventory or {})
+        inventory = inventory or Inventory()
+        context = ScanContext(subscription_ids=subscription_ids, resource_types=inventory.resource_types)
         results = await asyncio.gather(
             *(_timed(name, lambda c=collect: c(arm, context)) for name, collect in FINDING_COLLECTORS.items()),
             _timed("Azure Cost Management", lambda: cost.collect(arm, subscription_ids)),
@@ -108,6 +124,9 @@ async def run_scan(subscription_ids: list[str], credential: TokenCredential | No
     outputs = [output for _, output in finding_results if output is not None]
     if cost_data is not None:
         cost_status.notes = f"{cost_data.summary.currency} {cost_data.summary.total:,.2f} over {cost.LOOKBACK_DAYS} days"
+    elif (cost_data := reusable_cost(previous, subscription_ids, started_at)) is not None:
+        age = int((started_at - previous.completed_at).total_seconds() // 60)
+        cost_status.notes = f"Reused cost data from {previous.scan_id} ({age} minutes old) because the query failed."
     findings = merge_findings(
         outputs,
         cost_data.by_resource if cost_data else {},
@@ -119,8 +138,11 @@ async def run_scan(subscription_ids: list[str], credential: TokenCredential | No
         started_at=started_at,
         completed_at=completed_at,
         subscription_ids=subscription_ids,
-        resource_count=sum(context.resource_types.values()),
-        resource_types=context.resource_types,
+        resource_count=sum(inventory.resource_types.values()),
+        resource_types=inventory.resource_types,
+        resource_groups=inventory.resource_groups,
+        resource_tags=inventory.tags,
+        resource_costs={rid: round(c, 2) for rid, c in (cost_data.by_resource if cost_data else {}).items() if rid and c >= 0.01},
         findings=findings,
         collectors=[inventory_status, *(status for status, _ in finding_results), cost_status],
         cost=cost_data.summary if cost_data else None,

@@ -89,6 +89,10 @@ class ScanResult(BaseModel):
     subscription_ids: list[str]
     resource_count: int = 0
     resource_types: dict[str, int] = Field(default_factory=dict)
+    resource_groups: dict[str, int] = Field(default_factory=dict)
+    # Lowercase resource or resource group ID -> tags, and -> cost over the cost period.
+    resource_tags: dict[str, dict[str, str]] = Field(default_factory=dict)
+    resource_costs: dict[str, float] = Field(default_factory=dict)
     findings: list[Finding] = Field(default_factory=list)
     collectors: list[CollectorStatus] = Field(default_factory=list)
     cost: CostSummary | None = None

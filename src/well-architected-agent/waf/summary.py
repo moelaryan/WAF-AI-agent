@@ -6,6 +6,8 @@ from collections import Counter, defaultdict
 from typing import Any
 
 from .models import PILLAR_ORDER, SEVERITY_RANK, Finding, ScanResult, Severity
+from .prioritize import cost_target_progress, rank_recommendations
+from .profile import Profile
 
 
 def _money(amount: float | None) -> float | None:
@@ -53,7 +55,7 @@ def group_findings(findings: list[Finding]) -> list[dict[str, Any]]:
     return result
 
 
-def build_summary(scan: ScanResult, top_n: int = 15) -> dict[str, Any]:
+def build_summary(scan: ScanResult, top_n: int = 15, profile: Profile | None = None) -> dict[str, Any]:
     by_pillar: dict[str, dict[str, int]] = {p.value: {"High": 0, "Medium": 0, "Low": 0, "total": 0} for p in PILLAR_ORDER}
     for finding in scan.findings:
         bucket = by_pillar[finding.pillar.value]
@@ -74,12 +76,31 @@ def build_summary(scan: ScanResult, top_n: int = 15) -> dict[str, Any]:
             "currency": currencies.most_common(1)[0][0] if currencies else (scan.cost.currency if scan.cost else "USD"),
             "note": "Sum of Advisor savings estimates and the cost of idle resources; not additive with reservations.",
         },
-        "top_recommendations": group_findings(scan.findings)[:top_n],
+        "top_recommendations": _top(scan, profile, top_n),
         "collectors": [s.model_dump(exclude_none=True) for s in scan.collectors],
     }
     if scan.cost:
         summary["spend_last_30_days"] = {"amount": scan.cost.total, "currency": scan.cost.currency}
+    if profile is not None:
+        summary["profile"] = {
+            "goals": {p.value: g.priority.value for p, g in profile.goals.items()},
+            "applications": [app.name for app in profile.applications],
+            "is_default": profile.is_default(),
+        }
+        if progress := cost_target_progress(scan, profile):
+            summary["cost_target"] = progress
     return summary
+
+
+def _top(scan: ScanResult, profile: Profile | None, top_n: int) -> list[dict[str, Any]]:
+    if profile is None:
+        return group_findings(scan.findings)[:top_n]
+    keys = ("recommendation", "pillar", "severity", "score", "impact", "effort", "quick_win", "affected_resources",
+            "monthly_savings", "applications")
+    return [
+        {**{k: item[k] for k in keys if item.get(k) not in (None, [])}, "finding_ids": item["finding_ids"][:3]}
+        for item in rank_recommendations(scan, profile)[:top_n]
+    ]
 
 
 def filter_findings(

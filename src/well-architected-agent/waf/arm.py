@@ -17,6 +17,7 @@ ARM_ENDPOINT = "https://management.azure.com"
 ARM_SCOPE = "https://management.azure.com/.default"
 RESOURCE_GRAPH_API = "2022-10-01"
 RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
+USER_AGENT = "azure-well-architected-agent/0.3"
 MAX_RETRY_DELAY_S = 60.0
 
 
@@ -36,14 +37,16 @@ def _parse_hms(value: str) -> float | None:
 
 
 def retry_delay(headers: httpx.Headers, attempt: int) -> float:
-    for name in ("retry-after", "x-ms-ratelimit-microsoft.costmanagement-entity-retry-after",
-                 "x-ms-ratelimit-microsoft.costmanagement-tenant-retry-after"):
-        value = headers.get(name)
-        if value:
+    # ARM sends Retry-After; Cost Management sends several x-ms-ratelimit-*-retry-after headers (wait for the longest).
+    waits = []
+    for name, value in headers.items():
+        if name.lower() == "retry-after" or name.lower().endswith("-retry-after"):
             try:
-                return min(float(value), MAX_RETRY_DELAY_S)
+                waits.append(float(value))
             except ValueError:
                 pass
+    if waits:
+        return min(max(waits) + random.uniform(0, 1), MAX_RETRY_DELAY_S)
     reset = headers.get("x-ms-user-quota-resets-after")
     if reset and (seconds := _parse_hms(reset)) is not None:
         return min(seconds + 0.5, MAX_RETRY_DELAY_S)
@@ -97,13 +100,19 @@ class ArmClient:
         async with self._token_lock:
             if self._token is None or self._token.expires_on - 300 < time.time():
                 self._token = await asyncio.to_thread(self._credential.get_token, ARM_SCOPE)
-        return {"Authorization": f"Bearer {self._token.token}", "Content-Type": "application/json"}
+        return {"Authorization": f"Bearer {self._token.token}", "Content-Type": "application/json", "User-Agent": USER_AGENT}
 
     async def post(self, url: str, body: dict[str, Any], api_version: str | None = None) -> dict[str, Any]:
+        return await self._request("POST", url, body, api_version)
+
+    async def get(self, url: str, api_version: str | None = None) -> dict[str, Any]:
+        return await self._request("GET", url, None, api_version)
+
+    async def _request(self, method: str, url: str, body: dict[str, Any] | None, api_version: str | None) -> dict[str, Any]:
         params = {"api-version": api_version} if api_version and "api-version=" not in url else None
         for attempt in range(self._max_retries + 1):
             try:
-                response = await self._client.post(url, params=params, json=body, headers=await self._headers())
+                response = await self._client.request(method, url, params=params, json=body, headers=await self._headers())
             except httpx.TransportError as exc:
                 if attempt == self._max_retries:
                     raise ArmError(0, f"transport error: {exc}") from exc

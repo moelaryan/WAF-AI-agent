@@ -4,7 +4,7 @@ An AI agent that reviews your Azure environment against the five pillars of the 
 
 It runs as a [hosted agent on Microsoft Foundry Agent Service](https://learn.microsoft.com/azure/foundry/agents/concepts/hosted-agents), built with [Microsoft Agent Framework](https://github.com/microsoft/agent-framework).
 
-> **Status:** Milestone 2 (collectors). The agent scans configured subscriptions, normalizes findings to the five pillars, and answers questions grounded in the scan.
+> **Status:** Milestone 3 (agent reasoning). The agent scans configured subscriptions, ranks findings against your business goals at resource, application, and architecture level, surfaces cross-pillar trade-offs, and writes portal, Azure CLI, and Bicep remediation grounded in live configuration and Microsoft Learn.
 
 ## How it works
 
@@ -20,13 +20,31 @@ Deterministic collectors gather the evidence; the model only ranks, explains, an
 
 Findings get stable IDs (`F-xxxxxxxxxxxx`). The scanner removes duplicates across sources (an APRL check that restates an Advisor recommendation is merged into the Advisor finding and noted under `also_reported_by`), attaches each resource's 30-day cost, and ranks by severity, savings, and pillar. A collector failure doesn't fail the scan; it's reported in the collector status.
 
-The agent's tools: `run_environment_scan`, `get_scan_summary`, `list_findings`, `get_finding_details`, `get_cost_summary`. Scans are saved under `$HOME/.waf` (persisted per hosted-agent session); a shared store for the dashboard comes in Milestone 4.
+### Goal-aligned prioritization
+
+The **goal profile** sets a priority (High, Medium, Low, or Off) and an optional objective for each pillar, a cost-reduction target, and **applications** defined by resource groups or tags with a criticality (Mission-critical, Business-critical, Standard, Non-production). The agent edits it in conversation (`set_pillar_goal`, `set_cost_reduction_target`, `define_application`), and `discover_applications` suggests candidates from tags and resource groups. A `profile.json` deployed next to `main.py` seeds new sessions; copy [profile.example.json](src/well-architected-agent/profile.example.json) to start. It's git-ignored because it names your resource groups.
+
+Recommendations come in three levels, like the AWS Well-Architected Agent:
+
+| Level | Tool | What it shows |
+|---|---|---|
+| Recommendation | `get_prioritized_recommendations` | Findings grouped across resources and scored: severity × pillar priority × application criticality × breadth × savings share × effort × goal alignment. Each item explains its rank, impact, effort, quick-win flag, applications, and trade-offs. |
+| Application | `get_application_report` | Footprint, 30-day spend, findings by pillar, savings, goal conflicts, and top recommendations per application. |
+| Architecture | `get_architecture_insights` | Findings grouped into 14 cross-cutting themes (zone redundancy, network exposure, monitoring, identity, idle resources, and more) with scope, cost of affected resources, typical effort, and trade-offs. |
+
+**Trade-offs** are deterministic: each theme records which pillars it improves and which it costs (for example, zone redundancy improves Reliability and costs money). When a recommendation works against a pillar you marked High, it's flagged as a goal conflict and ranked slightly lower.
+
+### Remediation
+
+`get_remediation_context` returns the resource's live configuration (trimmed), the canonical resource type with recent stable API versions, likely read-only properties, every resource with the same issue, effort, and trade-offs. The agent then checks syntax with the [Microsoft Learn MCP server](https://learn.microsoft.com/training/support/mcp) (`microsoft_docs_search`, `microsoft_code_sample_search`) and writes portal steps, Azure CLI (read-only checks first, state-changing commands marked), and a minimal Bicep change with a `what-if` step. Set `WAF_ENABLE_LEARN_MCP=false` to disable the Learn tools.
+
+Other tools: `run_environment_scan`, `get_scan_summary`, `list_findings`, `get_finding_details`, `get_cost_summary`, `get_profile`, `remove_application`. Scans and profile edits are saved under `$HOME/.waf` (persisted per hosted-agent session); a shared store for the dashboard comes in Milestone 4. If Cost Management throttles a scan, cost data from a previous scan of the same subscriptions within 24 hours is reused and labeled.
 
 ## Roadmap
 
 1. ✅ **Skeleton** — `azd` provisions a Foundry project, model, and hosted agent.
 2. ✅ **Collectors** — Advisor, Defender for Cloud, APRL, custom rules, and Cost Management findings normalized to the five pillars.
-3. **Agent reasoning** — goal profiles, goal-based prioritization, application-level grouping, cross-pillar trade-offs, CLI and Bicep remediation.
+3. ✅ **Agent reasoning** — goal profiles, goal-based prioritization, application-level grouping, cross-pillar trade-offs, CLI and Bicep remediation.
 4. **Dashboard** — profile setup, ranked findings, recommendation detail, remediation tabs (with Cosmos DB storage).
 5. **IaC review** — upload Bicep for pre-deployment review.
 6. **Demo readiness** — evaluations and tracing.

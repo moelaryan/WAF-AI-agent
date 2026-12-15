@@ -1,0 +1,45 @@
+{
+  "goals": {
+    "Reliability": {
+      "priority": "High",
+      "objective": "99.9% availability for customer-facing apps"
+    },
+    "Security": {
+      "priority": "Medium",
+      "objective": ""
+    },
+    "Cost Optimization": {
+      "priority": "High",
+      "objective": "Reduce monthly spend by 20%"
+    },
+    "Operational Excellence": {
+      "priority": "Medium",
+      "objective": ""
+    },
+    "Performance Efficiency": {
+      "priority": "Low",
+      "objective": ""
+    }
+  },
+  "cost_reduction_target_percent": 20.0,
+  "applications": [
+    {
+      "name": "Checkout",
+      "description": "Customer-facing checkout service",
+      "criticality": "Mission-critical",
+      "resource_groups": [
+        "rg-checkout-prod"
+      ],
+      "tags": {}
+    },
+    {
+      "name": "Data platform",
+      "description": "",
+      "criticality": "Standard",
+      "resource_groups": [],
+      "tags": {
+        "workload": "data-platform"
+      }
+    }
+  ]
+}

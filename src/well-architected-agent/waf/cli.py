@@ -48,7 +48,7 @@ def main(argv: list[str] | None = None) -> int:
     if not subscriptions:
         print("No subscriptions. Pass --subscription or set WAF_SUBSCRIPTION_IDS.", file=sys.stderr)
         return 2
-    result = asyncio.run(run_scan(subscriptions))
+    result = asyncio.run(run_scan(subscriptions, previous=load_latest(args.data_dir)))
     path = save_scan(result, args.data_dir)
     _print(build_summary(result))
     print(f"\nSaved {len(result.findings)} findings to {path}", file=sys.stderr)

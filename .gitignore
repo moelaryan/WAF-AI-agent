@@ -14,3 +14,6 @@ __pycache__/
 # Scan output - never commit data from customer or internal environments
 scans/
 *.findings.json
+
+# Deployed goal profile (environment-specific; see profile.example.json)
+src/well-architected-agent/profile.json
