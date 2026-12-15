@@ -65,7 +65,7 @@ services:
                 version: "2026-09-29"
               name: gpt-6.1-sol
               sku:
-                capacity: 100
+                capacity: 300
                 name: GlobalStandard
         host: azure.ai.project
     dashboard:
@@ -75,6 +75,7 @@ services:
         docker:
             path: Dockerfile
             context: ..
+            registry: ${WAF_REGISTRY_ENDPOINT}
             remoteBuild: true
         hooks:
             postdeploy:

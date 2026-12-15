@@ -480,6 +480,185 @@ function appRow(app) {
   return row;
 }
 
+// ---------- IaC review ----------
+
+async function renderIacList() {
+  const data = await api("/api/iac/reviews");
+  const fileInput = h("input", { type: "file", id: "iac-file", accept: ".zip,.bicep,.bicepparam,.json" });
+  const lens = h("select", { id: "iac-lens", "aria-label": "Rule set" },
+    Object.entries(data.baselines).map(([value, label]) => h("option", { value }, label)));
+  const status = h("div", { class: "small muted", role: "status" });
+  const submit = async (start) => {
+    status.replaceChildren(h("span", { class: "spinner" }), "Starting the review…");
+    try {
+      const result = await start();
+      location.hash = `#/iac/${encodeURIComponent(result.review_id)}`;
+    } catch (error) {
+      status.replaceChildren(h("span", { class: "error" }, error.message));
+    }
+  };
+  const upload = () => {
+    const file = fileInput.files[0];
+    if (!file) { status.textContent = "Choose a file first."; return; }
+    submit(async () => {
+      const params = new URLSearchParams({ name: file.name, baseline: lens.value });
+      const response = await fetch(`/api/iac/reviews?${params}`, {
+        method: "POST", body: file, headers: { "Content-Type": "application/octet-stream", "X-WAF-Client": "dashboard" },
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(typeof body.detail === "string" ? body.detail : `HTTP ${response.status}`);
+      return body;
+    });
+  };
+  const sample = () => submit(() => api(`/api/iac/reviews/sample?baseline=${encodeURIComponent(lens.value)}`, { method: "POST", body: "{}" }));
+
+  const form = h("div", { class: "panel stack" },
+    h("h2", {}, "Review infrastructure as code before you deploy"),
+    h("p", { class: "muted small" }, "Upload a .zip of your Bicep project, a single .bicep or .bicepparam file, or an ARM template. Templates are compiled and checked with PSRule for Azure, whose rules map to the Well-Architected pillars, then ranked against your goals. Required parameters without values get labeled placeholders. Don't upload files that contain secrets."),
+    data.available ? null : h("div", { class: "callout" }, data.unavailable_reason || "IaC review isn't available on this server."),
+    h("div", { class: "filters" },
+      h("div", { class: "field" }, h("label", { for: "iac-file" }, "Files"), fileInput),
+      h("div", { class: "field" }, h("label", { for: "iac-lens" }, "Rule set (lens)"), lens),
+      h("button", { class: "primary", type: "button", onclick: upload, disabled: !data.available }, "Review"),
+      h("button", { type: "button", onclick: sample, disabled: !data.available }, "Try the sample project")),
+    status);
+
+  const rows = data.reviews.map((r) => h("tr", {
+    class: "clickable", tabindex: 0,
+    onclick: () => (location.hash = `#/iac/${encodeURIComponent(r.review_id)}`),
+    onkeydown: (e) => e.key === "Enter" && (location.hash = `#/iac/${encodeURIComponent(r.review_id)}`),
+  },
+    h("td", {}, r.name), h("td", { class: "small" }, data.baselines[r.baseline] || r.baseline || ""),
+    h("td", { class: "small" }, r.created_at ? ago(r.created_at) : ""),
+    h("td", {}, r.status === "running" ? h("span", {}, h("span", { class: "spinner" }), "Running") :
+      r.status === "completed" ? "Completed" : h("span", { class: "error" }, "Failed")),
+    h("td", {}, r.failures ?? ""), h("td", {}, r.high ?? ""), h("td", {}, r.resources ?? "")));
+  const list = h("div", { class: "panel section" }, h("h2", {}, "Recent reviews"),
+    rows.length ? h("table", {}, h("thead", {}, h("tr", {}, ["Name", "Rule set", "When", "Status", "Failed checks", "High", "Resources"].map((t) => h("th", {}, t)))),
+      h("tbody", {}, rows)) : h("p", { class: "muted" }, "No reviews yet."));
+  setView(h("h1", {}, "IaC review"), form, list);
+}
+
+async function renderIacReview(reviewId) {
+  const status = await api(`/api/iac/reviews/${encodeURIComponent(reviewId)}/status`).catch(() => null);
+  const back = h("a", { href: "#/iac", class: "small" }, "← All reviews");
+  if (status && status.status === "running") {
+    setView(back, h("div", { class: "panel section" }, h("p", {}, h("span", { class: "spinner" }), "Compiling the templates and running PSRule for Azure. This takes about a minute…")));
+    setTimeout(() => location.hash === `#/iac/${encodeURIComponent(reviewId)}` && route(), 4000);
+    return;
+  }
+  let r;
+  try {
+    r = await api(`/api/iac/reviews/${encodeURIComponent(reviewId)}`);
+  } catch (error) {
+    setView(back, h("div", { class: "panel section error" }, (status && status.error) || error.message));
+    return;
+  }
+  const header = h("div", { class: "panel stack" },
+    h("a", { href: "#/iac", class: "small" }, "← All reviews"),
+    h("h1", {}, r.name),
+    h("div", { class: "row" }, h("span", { class: "badge" }, r.lens), h("span", { class: "badge" }, `${r.file_list.length} files`),
+      h("span", { class: "badge" }, `${r.resources} resources evaluated`), h("span", { class: "badge" }, `${r.rules_failed} rules failed`),
+      h("span", { class: "badge" }, `${r.rules_passed} checks passed`),
+      h("span", { class: "badge", title: Object.entries(r.tools || {}).map(([k, v]) => `${k} ${v}`).join(", ") }, `${r.duration_s}s`)),
+    r.error ? h("div", { class: "callout" }, h("strong", {}, "Review failed: "), r.error) : null,
+    r.compile_errors.length ? h("div", { class: "callout" }, h("strong", {}, "Didn't compile: "), h("ul", { class: "plain" }, r.compile_errors.map((e) => h("li", { class: "small" }, e)))) : null,
+    Object.keys(r.parameters_assumed).length ? h("div", { class: "callout info small" }, h("strong", {}, "Placeholder values were used for: "),
+      Object.entries(r.parameters_assumed).map(([file, names]) => `${file}: ${names.join(", ")}`).join("; "),
+      ". Add a .bicepparam file to review with real values.") : null,
+    r.errors.length ? h("details", { class: "small" }, h("summary", {}, `${r.errors.length} rule or expansion errors`), h("ul", { class: "plain" }, r.errors.map((e) => h("li", {}, e)))) : null);
+
+  const pillarPanel = h("div", { class: "panel bars" }, h("div", { class: "spread" }, h("h2", {}, "Failed checks by pillar"),
+    h("div", { class: "legend" }, h("span", { class: "high" }, "High"), h("span", { class: "medium" }, "Medium"), h("span", { class: "low" }, "Low"))));
+  const maxTotal = Math.max(...Object.values(r.findings_by_pillar).map((p) => p.total), 1);
+  for (const pillar of PILLARS) {
+    const p = r.findings_by_pillar[pillar];
+    pillarPanel.append(h("div", { class: "bar-row" }, h("div", {}, pillar), bar([["high", p.High], ["medium", p.Medium], ["low", p.Low]], maxTotal), h("strong", {}, p.total)));
+  }
+  const resourcePanel = h("div", { class: "panel" }, h("h2", {}, "Resources evaluated"),
+    h("table", {}, h("tbody", {}, r.resource_list.slice(0, 40).map((res) => h("tr", {},
+      h("td", {}, res.name, h("div", { class: "small muted" }, res.type)),
+      h("td", { class: "small" }, res.template, res.module_path.length ? h("div", { class: "muted" }, `module ${res.module_path.join(" / ")}`) : null))))));
+
+  const recs = h("div", { class: "panel" }, h("h2", {}, "Failed checks, ranked for your goals"),
+    r.recommendations.length ? h("table", {},
+      h("thead", {}, h("tr", {}, ["#", "Check", "Pillar", "Severity", "Score", "Effort", "Resources", "Goal conflict"].map((t) => h("th", {}, t)))),
+      h("tbody", {}, r.recommendations.flatMap((item, i) => {
+        const detail = h("tr", { hidden: true }, h("td", {}), h("td", { colspan: 7 },
+          h("p", { class: "small" }, item.tradeoffs.note),
+          h("table", {}, h("tbody", {}, item.targets.map((t) => h("tr", {},
+            h("td", { class: "small" }, t.resource, h("div", { class: "muted" }, t.type)),
+            h("td", { class: "small" }, t.template, t.module_path && t.module_path.length ? h("div", { class: "muted" }, `module ${t.module_path.join(" / ")}`) : null),
+            h("td", { class: "small" }, (t.reasons || []).join(" ")))))),
+          h("a", { class: "small", href: `https://azure.github.io/PSRule.Rules.Azure/en/rules/${encodeURIComponent(item.rule)}/`, target: "_blank", rel: "noopener noreferrer" }, `${item.rule} documentation`)));
+        const toggle = () => { detail.hidden = !detail.hidden; };
+        const row = h("tr", { class: "clickable", tabindex: 0, onclick: toggle, onkeydown: (e) => e.key === "Enter" && toggle() },
+          h("td", { class: "muted" }, i + 1),
+          h("td", {}, h("div", {}, item.recommendation), h("div", { class: "small muted" }, item.rule)),
+          h("td", {}, pillarBadge(item.pillar)), h("td", {}, severityBadge(item.severity)), h("td", {}, h("strong", {}, item.score)),
+          h("td", { class: "small" }, item.effort), h("td", {}, item.affected_resources),
+          h("td", {}, item.tradeoffs.conflicts_with_goals.length ? h("span", { class: "badge conflict" }, `⚠ ${item.tradeoffs.conflicts_with_goals.map((c) => c.pillar).join(", ")}`) : ""));
+        return [row, detail];
+      }))) : h("p", { class: "muted" }, "No failed checks for this rule set."));
+
+  const agentPanel = h("div", { class: "panel", id: "agent-review" });
+  const files = h("div", { class: "panel" }, h("h2", {}, "Files"), h("ul", { class: "plain" }, r.file_list.map((path) => {
+    const pre = h("pre", { hidden: true });
+    const show = async () => {
+      if (!pre.hidden) { pre.hidden = true; return; }
+      const source = await api(`/api/iac/reviews/${encodeURIComponent(reviewId)}/source?path=${encodeURIComponent(path)}`);
+      pre.textContent = source.text;
+      pre.hidden = false;
+    };
+    return h("li", {}, h("button", { class: "link", type: "button", onclick: show }, path),
+      r.entry_points.includes(path) ? h("span", { class: "badge small" }, "entry point") : null, pre);
+  })));
+
+  setView(header, h("div", { class: "grid two section" }, pillarPanel, resourcePanel), h("div", { class: "section" }, agentPanel),
+    h("div", { class: "section" }, recs), h("div", { class: "section" }, files));
+  if (r.status === "completed") loadAgentReview(agentPanel, reviewId, false);
+  else agentPanel.remove();
+}
+
+async function loadAgentReview(panel, reviewId, start, refresh = false) {
+  panel.replaceChildren(h("div", { class: "spread" }, h("h2", {}, "Agent architecture review"), h("span", { class: "small muted" }, "AI-generated from the rule results and your files")));
+  const url = `/api/iac/reviews/${encodeURIComponent(reviewId)}/agent-review`;
+  let state;
+  try {
+    state = start ? await api(url, { method: "POST", body: JSON.stringify({ refresh }) }) : await api(url);
+  } catch (error) {
+    panel.append(h("p", { class: "error" }, error.message));
+    return;
+  }
+  if (state.status === "generating") {
+    panel.append(h("p", {}, h("span", { class: "spinner" }), "The agent is reading the results and your files. This takes about a minute…"));
+    setTimeout(() => document.body.contains(panel) && loadAgentReview(panel, reviewId, false), 5000);
+    return;
+  }
+  if (state.status === "error") panel.append(h("p", { class: "error" }, state.error));
+  if (state.status !== "ready") {
+    panel.append(h("p", { class: "muted" }, "Get a summary of the architecture, the top risks for your goals, minimal Bicep changes, and the trade-offs."),
+      h("button", { class: "primary", onclick: () => loadAgentReview(panel, reviewId, true) }, "Generate agent review"));
+    return;
+  }
+  const labels = { summary: "Summary", risks: "Top risks", changes: "Recommended changes", tradeoffs: "Trade-offs & gaps" };
+  const keys = Object.keys(labels).filter((k) => state.tabs[k]);
+  const body = h("div", { class: "markdown" });
+  const tabs = h("div", { class: "remediation-tabs", role: "tablist" });
+  const show = (key) => {
+    body.innerHTML = state.tabs[key]; // Sanitized on the server.
+    for (const button of tabs.children) button.classList.toggle("active", button.dataset.key === key);
+  };
+  for (const key of keys) {
+    const button = h("button", { type: "button", role: "tab", onclick: () => show(key) }, labels[key]);
+    button.dataset.key = key;
+    tabs.append(button);
+  }
+  panel.append(tabs, body, h("div", { class: "row small muted section" }, `Generated ${state.generated_at ? ago(state.generated_at) : ""}.`,
+    h("button", { class: "link", onclick: () => loadAgentReview(panel, reviewId, true, true) }, "Regenerate")));
+  if (keys.length) show(keys[0]);
+}
+
 // ---------- chat ----------
 
 const chat = {
@@ -539,6 +718,8 @@ async function route() {
     else if (page === "recommendation") await renderRecommendation(decodeURIComponent(rest[0]), decodeURIComponent(rest.slice(1).join("/")));
     else if (page === "applications") await renderApplications();
     else if (page === "architecture") await renderArchitecture();
+    else if (page === "iac" && rest[0]) await renderIacReview(decodeURIComponent(rest[0]));
+    else if (page === "iac") await renderIacList();
     else if (page === "profile") await renderProfile();
     else await renderOverview();
   } catch (error) {

@@ -119,6 +119,8 @@ ul.plain li { margin: 4px 0; }
 .remediation-tabs button { border: none; border-bottom: 2px solid transparent; border-radius: 0; background: none; color: var(--muted); }
 .remediation-tabs button.active { color: var(--brand); border-bottom-color: var(--brand); }
 .markdown table { margin: 8px 0; }
+details summary { cursor: pointer; color: var(--muted); }
+.badge.small { font-size: 11px; margin-left: 6px; }
 .markdown h3 { margin-top: 14px; }
 .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid #c8d7e6; border-top-color: var(--brand); border-radius: 50%; animation: spin 0.9s linear infinite; vertical-align: -2px; margin-right: 6px; }
 @keyframes spin { to { transform: rotate(360deg); } }

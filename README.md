@@ -4,7 +4,7 @@ An AI agent that reviews your Azure environment against the five pillars of the 
 
 It runs as a [hosted agent on Microsoft Foundry Agent Service](https://learn.microsoft.com/azure/foundry/agents/concepts/hosted-agents), built with [Microsoft Agent Framework](https://github.com/microsoft/agent-framework), with a web dashboard on Azure Container Apps.
 
-> **Status:** Milestone 4 (dashboard). Scans, goals, and remediation live in a private Cosmos DB store shared by the agent, the dashboard, and a daily scheduled scan. The dashboard shows ranked recommendations at resource, application, and architecture level, lets you edit goals, generates remediation in portal / CLI / Bicep tabs, and includes a chat with the agent.
+> **Status:** Milestone 5 (IaC review). On top of environment scans, ranked recommendations, goal editing, remediation tabs, chat, and daily scans, you can upload Bicep or ARM templates for a pre-deployment review with PSRule for Azure and an agent architecture review.
 
 ## Architecture
 
@@ -22,6 +22,8 @@ It runs as a [hosted agent on Microsoft Foundry Agent Service](https://learn.mic
 - **Dashboard** (FastAPI, `src/dashboard`) runs scans, serves the UI, and exposes a store API (`/api/store/...`). Container Apps sign-in (Microsoft Entra ID, no client secret) admits only the owner and the hosted agent's identity.
 - **Hosted agent** reads and writes the store through the dashboard's API with its Entra identity (`WAF_STORE_URL`, `WAF_STORE_SCOPE`), so it sees the same scans and goals as the dashboard.
 - **Scheduled scan job** runs `python -m waf.cli scan` daily at 06:00 UTC with the dashboard identity, so recommendations stay current.
+- **IaC review** runs in the dashboard container, which includes PowerShell 7, the Bicep CLI, and PSRule for Azure. The hosted agent asks the dashboard to review files shared in chat.
+
 ## How it works
 
 Deterministic collectors gather the evidence; the model only ranks, explains, and proposes remediation.
@@ -54,16 +56,29 @@ Recommendations come in three levels, like the AWS Well-Architected Agent:
 
 `get_remediation_context` returns the resource's live configuration (trimmed), the canonical resource type with recent stable API versions, likely read-only properties, every resource with the same issue, effort, and trade-offs. The agent then checks syntax with the [Microsoft Learn MCP server](https://learn.microsoft.com/training/support/mcp) (`microsoft_docs_search`, `microsoft_code_sample_search`) and writes portal steps, Azure CLI (read-only checks first, state-changing commands marked), and a minimal Bicep change with a `what-if` step. Set `WAF_ENABLE_LEARN_MCP=false` to disable the Learn tools.
 
-Other tools: `run_environment_scan`, `get_scan_summary`, `list_findings`, `get_finding_details`, `get_cost_summary`, `get_profile`, `remove_application`. Scans and profile edits are saved under `$HOME/.waf` (persisted per hosted-agent session); a shared store for the dashboard comes in Milestone 4. If Cost Management throttles a scan, cost data from a previous scan of the same subscriptions within 24 hours is reused and labeled.
+Other tools: `run_environment_scan`, `get_scan_summary`, `list_findings`, `get_finding_details`, `get_cost_summary`, `get_profile`, `remove_application`. If Cost Management throttles a scan, cost data from a previous scan of the same subscriptions within 24 hours is reused and labeled.
 
+### Pre-deployment IaC review
+
+Like the AWS agent's architecture review of uploaded IaC, the **IaC review** page (and the `review_iac` agent tool) checks Bicep and ARM templates before they're deployed:
+
+1. Upload a `.zip` of a Bicep project, a `.bicep` or `.bicepparam` file, or an ARM template, and pick a rule set: all pillars (`Azure.Default`), a single Well-Architected pillar baseline, or the Microsoft cloud security benchmark.
+2. The dashboard finds the entry points (`.bicepparam` files, Bicep files no other file references as a module, and ARM templates), compiles them with the Bicep CLI, and writes a parameters file. Values come from `.bicepparam` or `*.parameters.json`; any other required parameter gets a labeled placeholder.
+3. [PSRule for Azure](https://azure.github.io/PSRule.Rules.Azure/) evaluates the expanded resources, including resources inside modules. Each failed rule carries its Well-Architected pillar, severity, reasons, and documentation link, and is mapped back to its template and module.
+4. Failed rules are grouped across resources and ranked against your goal profile, with the same impact, effort, and trade-off model as scan findings.
+5. **Generate agent review** asks the agent for a summary, the top risks, minimal Bicep changes to your files, and trade-offs and gaps, grounded in the rule results (`get_iac_review`) and your source (`get_iac_source`).
+
+Uploads are limited to 5 MB and to `.bicep`, `.bicepparam`, and `.json` files (`bicepconfig.json` is ignored). File references that leave the upload, private registry modules, and template specs are rejected, and the compiler runs without the app's credentials. Reviews are stored for 30 days. Don't upload files that contain secrets. A sample project with deliberate issues is in [src/dashboard/samples/contoso-web](src/dashboard/samples/contoso-web); use **Try the sample project** on the IaC review page.
 ## Roadmap
 
 1. ✅ **Skeleton** — `azd` provisions a Foundry project, model, and hosted agent.
 2. ✅ **Collectors** — Advisor, Defender for Cloud, APRL, custom rules, and Cost Management findings normalized to the five pillars.
 3. ✅ **Agent reasoning** — goal profiles, goal-based prioritization, application-level grouping, cross-pillar trade-offs, CLI and Bicep remediation.
 4. ✅ **Dashboard** — profile setup, ranked findings, recommendation detail, remediation tabs, chat, private Cosmos DB store, daily scans.
-5. **IaC review** — upload Bicep for pre-deployment review.
+5. ✅ **IaC review** — upload Bicep or ARM templates for a pre-deployment review with PSRule for Azure, ranked for your goals, plus an agent architecture review.
 6. **Demo readiness** — evaluations and tracing.
+
+**Future:** a multi-tenant service that customers connect to with a multi-tenant app registration (admin consent, read-only roles, a managed identity as its credential), with data isolated per tenant. Today each tenant deploys its own copy.
 
 ## Prerequisites
 
@@ -90,6 +105,8 @@ azd deploy well-architected-agent  # first time only: picks up the dashboard URL
 ```
 
 The dashboard identity gets Reader, Security Reader, and Cost Management Reader on each subscription in `WAF_SUBSCRIPTION_IDS` automatically. Open `WAF_DASHBOARD_URL` (from `azd env get-values`) and sign in.
+
+The model deployment uses 300K tokens per minute (`azure.yaml`), because reviews of larger templates and scans send long tool results to the model. After the first provision, the Foundry provider reads deployments from the `AI_PROJECT_DEPLOYMENTS` environment value, so to change capacity later, edit `capacity` in that value in `.azure/<env>/.env` (keep its escaping as it is) and run `azd provision foundry`.
 
 ### Grant the agent read access to the scanned subscriptions
 
@@ -118,7 +135,10 @@ cd src/well-architected-agent
 python -m waf.cli --data-dir ../../scans scan --subscription <subscription-id>
 python -m waf.cli --data-dir ../../scans summary
 python -m waf.cli --data-dir ../../scans profile push profile.json
+python -m waf.cli --data-dir ../../scans iac ../dashboard/samples/contoso-web   # needs pwsh, PSRule.Rules.Azure, and Bicep
 ```
+
+For local IaC reviews, install [PowerShell 7](https://learn.microsoft.com/powershell/scripting/install/installing-powershell) and the rules (`Install-Module PSRule.Rules.Azure -Scope CurrentUser`); the Bicep CLI from `az bicep install` is found automatically, or set `WAF_BICEP_PATH`.
 
 ### Run the agent locally
 
@@ -156,6 +176,9 @@ uvicorn app:app --port 8010
 cd src/well-architected-agent && python -m unittest discover -s tests -t .
 cd src/dashboard && python -m unittest discover -s tests -t .
 ```
+
+Set `WAF_IAC_INTEGRATION=1` to also run the IaC review integration tests against the real Bicep CLI and PSRule for Azure (about a minute).
+
 ### Refresh the APRL rules
 
 ```bash
@@ -175,7 +198,7 @@ Also delete the `waf-dashboard-<environment>` app registration in Microsoft Entr
 
 ## Third-party content
 
-`waf/rules/aprl_rules.json` is derived from the [Azure Proactive Resiliency Library v2](https://github.com/Azure/Azure-Proactive-Resiliency-Library-v2), MIT license (see `waf/rules/APRL-LICENSE.txt`).
+`waf/rules/aprl_rules.json` is derived from the [Azure Proactive Resiliency Library v2](https://github.com/Azure/Azure-Proactive-Resiliency-Library-v2), MIT license (see `waf/rules/APRL-LICENSE.txt`). The dashboard image installs [PSRule](https://github.com/microsoft/PSRule) and [PSRule for Azure](https://github.com/Azure/PSRule.Rules.Azure) (MIT) from the PowerShell Gallery, plus PowerShell 7 and the Bicep CLI (MIT) from their GitHub releases.
 
 ## Responsible AI
 

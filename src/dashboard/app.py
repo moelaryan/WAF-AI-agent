@@ -23,6 +23,19 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from waf.applications import build_index, discover
 from waf.config import subscription_ids_from_env
+from waf.iac import (
+    BASELINES,
+    MAX_UPLOAD_BYTES,
+    IacError,
+    IacReview,
+    analyze,
+    analyzer_available,
+    extract_files,
+    new_review_id,
+    normalize_files,
+    review_summary,
+    validate_references,
+)
 from waf.models import ScanResult
 from waf.prioritize import application_report, architecture_insights, build_groups, rank_recommendations, score_group
 from waf.profile import Profile
@@ -32,7 +45,7 @@ from waf.summary import build_summary, compact
 from waf.themes import theme_for
 
 from agent_client import AgentClient, AgentError
-from render import split_sections, to_html
+from render import IAC_SECTION_KEYS, split_sections, to_html
 
 logger = logging.getLogger("dashboard")
 STATIC = Path(__file__).resolve().parent / "static"
@@ -46,6 +59,19 @@ Answer with exactly these level-2 sections, in this order, and nothing before th
 ## Bicep
 ## Notes
 Put prerequisites, trade-offs against the user's goals, effort, and how to verify the fix under Notes."""
+IAC_REVIEW_PROMPT = """\
+Write an architecture review of IaC review {review_id}. Call get_iac_review first, then get_iac_source for
+each file you cite. Answer with exactly these level-2 sections, in this order, and nothing before the first one:
+## Summary
+## Top risks
+## Recommended changes
+## Trade-offs and gaps
+Under Summary, describe the architecture the templates deploy and the overall posture by pillar against the
+user's goals. Under Top risks, rank the five most important issues, citing rule names, resources, and files.
+Under Recommended changes, show minimal Bicep edits to the uploaded files for those risks, each with its file
+path. Under Trade-offs and gaps, cover cross-pillar trade-offs, placeholder parameters, and what PSRule can't
+check (for example traffic, data, and application code)."""
+SAMPLE_DIR = Path(__file__).resolve().parent / "samples" / "contoso-web"
 
 
 class State:
@@ -58,6 +84,9 @@ class State:
         self.scan_status: dict[str, Any] = {"running": False}
         self.remediation_tasks: dict[str, asyncio.Task] = {}
         self.remediation_errors: dict[str, str] = {}
+        self.iac_tasks: dict[str, asyncio.Task] = {}
+        self.iac_status: dict[str, dict[str, Any]] = {}
+        self.iac_slots = asyncio.Semaphore(1)
 
 
 state = State()
@@ -141,10 +170,13 @@ async def healthz() -> dict[str, str]:
 
 @app.get("/api/me")
 async def me(request: Request) -> dict[str, Any]:
+    iac_available, iac_reason = analyzer_available()
     return {
         "name": request.headers.get("x-ms-client-principal-name") or "local developer",
         "agent_configured": state.agent is not None,
         "storage": "Cosmos DB" if os.environ.get("WAF_COSMOS_ENDPOINT") else "local files",
+        "iac_available": iac_available,
+        "iac_unavailable_reason": iac_reason or None,
     }
 
 
@@ -352,6 +384,166 @@ async def index() -> FileResponse:
     return FileResponse(STATIC / "index.html")
 
 
+# ---------- Pre-deployment IaC review ----------
+
+
+async def _run_iac_review(review_id: str, files: dict[str, str], name: str, baseline: str) -> None:
+    try:
+        async with state.iac_slots:
+            review = await asyncio.to_thread(analyze, files, name, baseline, review_id)
+        await state.store.save_iac_review(review)
+        state.iac_status[review_id] = {"status": review.status, "error": review.error, "name": name}
+    except Exception as exc:
+        logger.exception("IaC review %s failed", review_id)
+        state.iac_status[review_id] = {"status": "failed", "error": str(exc)[:500], "name": name}
+    finally:
+        state.iac_tasks.pop(review_id, None)
+
+
+def _start_iac_review(files: dict[str, str], name: str, baseline: str) -> dict[str, Any]:
+    if baseline not in BASELINES:
+        raise HTTPException(422, f"Unknown rule set. Use one of: {', '.join(BASELINES)}.")
+    available, reason = analyzer_available()
+    if not available:
+        raise HTTPException(503, reason)
+    try:
+        validate_references(files)
+    except IacError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    review_id = new_review_id()
+    state.iac_status[review_id] = {"status": "running", "name": name, "baseline": baseline,
+                                   "created_at": datetime.now(timezone.utc).isoformat()}
+    state.iac_tasks[review_id] = asyncio.create_task(_run_iac_review(review_id, files, name[:80], baseline))
+    return {"review_id": review_id, "status": "running"}
+
+
+@app.post("/api/iac/reviews", status_code=202)
+async def upload_iac_review(request: Request, name: str = "upload", baseline: str = "Azure.Default") -> dict[str, Any]:
+    if int(request.headers.get("content-length") or 0) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, f"The upload is larger than {MAX_UPLOAD_BYTES // (1024 * 1024)} MB.")
+    try:
+        files = extract_files(await request.body(), name)
+    except IacError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return _start_iac_review(files, Path(name).name or "upload", baseline)
+
+
+class InlineReview(BaseModel):
+    files: dict[str, str]
+    name: str = Field(default="inline", max_length=80)
+    baseline: str = "Azure.Default"
+
+
+@app.post("/api/iac/reviews/inline", status_code=202)
+async def inline_iac_review(body: InlineReview) -> dict[str, Any]:
+    try:
+        files = normalize_files(body.files)
+    except IacError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return _start_iac_review(files, body.name, body.baseline)
+
+
+@app.post("/api/iac/reviews/sample", status_code=202)
+async def sample_iac_review(baseline: str = "Azure.Default") -> dict[str, Any]:
+    files = {p.relative_to(SAMPLE_DIR).as_posix(): p.read_text(encoding="utf-8") for p in SAMPLE_DIR.rglob("*.bicep")}
+    return _start_iac_review(files, "contoso-web (sample)", baseline)
+
+
+@app.get("/api/iac/reviews")
+async def list_iac_reviews() -> dict[str, Any]:
+    available, reason = analyzer_available()
+    stored = await state.store.list_iac_reviews(limit=30)
+    stored_ids = {entry["review_id"] for entry in stored}
+    running = [{"review_id": review_id, **status} for review_id, status in state.iac_status.items()
+               if status.get("status") == "running" and review_id not in stored_ids]
+    return {"reviews": running + stored, "baselines": BASELINES, "available": available, "unavailable_reason": reason or None}
+
+
+async def _load_review(review_id: str) -> IacReview:
+    try:
+        review = await state.store.load_iac_review(review_id)
+    except ValueError as exc:
+        raise HTTPException(404, "Review not found.") from exc
+    if review is None:
+        raise HTTPException(404, "Review not found.")
+    return review
+
+
+@app.get("/api/iac/reviews/{review_id}/status")
+async def iac_review_status(review_id: str) -> dict[str, Any]:
+    if status := state.iac_status.get(review_id):
+        return {"review_id": review_id, **status}
+    review = await _load_review(review_id)
+    return {"review_id": review_id, "status": review.status, "error": review.error}
+
+
+@app.get("/api/iac/reviews/{review_id}")
+async def iac_review_detail(review_id: str) -> dict[str, Any]:
+    review = await _load_review(review_id)
+    return review_summary(review, await state.store.load_profile())
+
+
+@app.get("/api/iac/reviews/{review_id}/source")
+async def iac_review_source(review_id: str, path: str) -> dict[str, Any]:
+    review = await _load_review(review_id)
+    if path not in review.sources:
+        raise HTTPException(404, "File not found in the review.")
+    return {"path": path, "text": review.sources[path]}
+
+
+def _agent_review_key(review_id: str) -> str:
+    return f"IAC-{review_id}"
+
+
+def _agent_review_view(record: dict[str, Any]) -> dict[str, Any]:
+    sections = split_sections(record.get("markdown", ""), IAC_SECTION_KEYS, default="summary")
+    return {"status": "ready", "generated_at": record.get("generated_at"),
+            "tabs": {key: to_html(value) for key, value in sections.items() if value}}
+
+
+async def _generate_agent_review(review_id: str) -> None:
+    key = _agent_review_key(review_id)
+    try:
+        text, _ = await require_agent().respond(IAC_REVIEW_PROMPT.format(review_id=review_id))
+        if not text:
+            raise AgentError("The agent returned an empty response.")
+        await state.store.save_remediation(key, {"finding_id": key, "markdown": text,
+                                                  "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+        state.remediation_errors.pop(key, None)
+    except Exception as exc:
+        logger.exception("agent review failed for %s", review_id)
+        state.remediation_errors[key] = str(exc)[:500]
+    finally:
+        state.remediation_tasks.pop(key, None)
+
+
+@app.post("/api/iac/reviews/{review_id}/agent-review")
+async def iac_agent_review(review_id: str, body: RemediationRequest) -> dict[str, Any]:
+    review = await _load_review(review_id)
+    if review.status != "completed":
+        raise HTTPException(409, "The review didn't complete.")
+    require_agent()
+    key = _agent_review_key(review_id)
+    if key in state.remediation_tasks:
+        return {"status": "generating"}
+    if not body.refresh and (record := await state.store.get_remediation(key)):
+        return _agent_review_view(record)
+    state.remediation_errors.pop(key, None)
+    state.remediation_tasks[key] = asyncio.create_task(_generate_agent_review(review_id))
+    return {"status": "generating"}
+
+
+@app.get("/api/iac/reviews/{review_id}/agent-review")
+async def iac_agent_review_status(review_id: str) -> dict[str, Any]:
+    key = _agent_review_key(review_id)
+    if key in state.remediation_tasks:
+        return {"status": "generating"}
+    if error := state.remediation_errors.get(key):
+        return {"status": "error", "error": error}
+    record = await state.store.get_remediation(key)
+    return _agent_review_view(record) if record else {"status": "none"}
+
+
 # ---------- Store API used by the hosted agent (Cosmos DB is private to this app's network) ----------
 
 
@@ -435,6 +627,29 @@ async def store_put_remediation(request: Request, finding_id: str, record: dict[
     require_store_principal(request)
     await state.store.save_remediation(finding_id, record)
     return {"saved": True}
+
+
+@app.get("/api/store/iac")
+async def store_list_iac(request: Request, limit: int = 50) -> list[dict[str, Any]]:
+    require_store_principal(request)
+    return await state.store.list_iac_reviews(limit=max(1, min(limit, 100)))
+
+
+@app.get("/api/store/iac/{review_id}")
+async def store_get_iac(request: Request, review_id: str) -> Response:
+    require_store_principal(request)
+    return _json((await _load_review(review_id)).model_dump_json())
+
+
+@app.post("/api/store/iac", status_code=201)
+async def store_save_iac(request: Request) -> dict[str, Any]:
+    require_store_principal(request)
+    try:
+        review = IacReview.model_validate_json(await request.body())
+        await state.store.save_iac_review(review)
+    except (ValidationError, ValueError) as exc:
+        raise HTTPException(422, "Invalid review payload.") from exc
+    return {"review_id": review.review_id}
 
 
 app.mount("/static", StaticFiles(directory=STATIC), name="static")

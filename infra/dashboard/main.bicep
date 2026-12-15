@@ -69,7 +69,7 @@ module scanAccess 'scan-access.bicep' = [for subscriptionId in subscriptionIds: 
   }
 }]
 
-output AZURE_CONTAINER_REGISTRY_ENDPOINT string = resources.outputs.registryLoginServer
+output WAF_REGISTRY_ENDPOINT string = resources.outputs.registryLoginServer
 output WAF_COSMOS_ENDPOINT string = resources.outputs.cosmosEndpoint
 output WAF_DASHBOARD_URL string = resources.outputs.dashboardUrl
 output WAF_DASHBOARD_NAME string = resources.outputs.dashboardName

@@ -11,6 +11,10 @@ from azure.core.credentials import AccessToken, TokenCredential
 
 SCOPE = "https://ai.azure.com/.default"
 TIMEOUT_S = 600.0
+# One-shot requests (remediation, IaC reviews) are retried when the model deployment is rate limited.
+# Chat turns aren't, because a failed turn may already be recorded in the conversation.
+RATE_LIMIT_RETRIES = 2
+RATE_LIMIT_BACKOFF_S = 30.0
 
 
 class AgentError(Exception):
@@ -65,8 +69,15 @@ class AgentClient:
         body: dict[str, Any] = {"input": message}
         if conversation_id:
             body["conversation"] = conversation_id
-        response = await self._post("responses", body)
-        if response.get("status") not in (None, "completed"):
-            raise AgentError(f"Agent response status: {response.get('status')} {response.get('error') or ''}")
+        for attempt in range(RATE_LIMIT_RETRIES + 1):
+            response = await self._post("responses", body)
+            status = response.get("status")
+            if status in (None, "completed"):
+                break
+            error = str(response.get("error") or "")
+            if attempt < RATE_LIMIT_RETRIES and "rate limit" in error.lower() and not conversation_id:
+                await asyncio.sleep(RATE_LIMIT_BACKOFF_S * (attempt + 1))
+                continue
+            raise AgentError(f"Agent response status: {status} {error[:500]}")
         conversation = response.get("conversation")
         return output_text(response), conversation.get("id") if isinstance(conversation, dict) else conversation_id

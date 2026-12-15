@@ -5,6 +5,7 @@ Usage (from src/well-architected-agent):
   python -m waf.cli summary
   python -m waf.cli profile show
   python -m waf.cli profile push <profile.json>
+  python -m waf.cli iac <folder | file.zip | main.bicep> [--baseline Azure.Pillar.Security]
 Subscriptions default to WAF_SUBSCRIPTION_IDS (comma-separated). Data goes to Cosmos DB when
 WAF_COSMOS_ENDPOINT is set, otherwise to --data-dir, WAF_DATA_DIR, or ~/.waf.
 """
@@ -19,6 +20,7 @@ import sys
 from pathlib import Path
 
 from .config import subscription_ids_from_env
+from .iac import BASELINES, is_iac_file, analyze, extract_files, normalize_files, review_summary
 from .profile import Profile
 from .scanner import run_scan
 from .store import FileStore, Store, create_store
@@ -46,6 +48,24 @@ async def _run(args: argparse.Namespace, store: Store) -> int:
         _print((await store.load_profile()).describe())
         return 0
 
+    if args.command == "iac":
+        source = Path(args.path)
+        if source.is_dir():
+            files = {p.relative_to(source).as_posix(): p.read_text(encoding="utf-8-sig") for p in source.rglob("*") if p.is_file()}
+            files = normalize_files({k: v for k, v in files.items() if is_iac_file(k)})
+        else:
+            files = extract_files(source.read_bytes(), source.name)
+        review = analyze(files, source.name, args.baseline)
+        await store.save_iac_review(review)
+        summary = review_summary(review, await store.load_profile())
+        summary.pop("resource_list")
+        summary["recommendations"] = [
+            {k: item[k] for k in ("rule", "recommendation", "pillar", "severity", "score", "affected_resources")}
+            for item in summary["recommendations"]
+        ]
+        _print(summary)
+        return 0 if review.status == "completed" else 1
+
     subscriptions = args.subscription or subscription_ids_from_env()
     if not subscriptions:
         print("No subscriptions. Pass --subscription or set WAF_SUBSCRIPTION_IDS.", file=sys.stderr)
@@ -71,6 +91,9 @@ def main(argv: list[str] | None = None) -> int:
     actions.add_parser("show")
     push = actions.add_parser("push")
     push.add_argument("file", help="profile JSON file, e.g. profile.json")
+    iac = sub.add_parser("iac", help="review Bicep or ARM templates before deployment (needs pwsh, PSRule.Rules.Azure, and Bicep)")
+    iac.add_argument("path", help="folder, .zip, .bicep, .bicepparam, or ARM .json file")
+    iac.add_argument("--baseline", default="Azure.Default", choices=sorted(BASELINES))
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING)
 

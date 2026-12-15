@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import time
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
@@ -20,16 +21,27 @@ from typing import Any
 
 import httpx
 
+from .iac import IacReview, review_index_entry
 from .models import Finding, ScanResult
 from .profile import Profile
 from .scanner import sort_key
 
 KEEP_SCANS = 5
+KEEP_IAC_REVIEWS = 50
 BUNDLED_PROFILE = Path(__file__).resolve().parent.parent / "profile.json"
 SCAN_TTL_S = 30 * 24 * 3600
 INDEX_TTL_S = 180 * 24 * 3600
 MAP_CHUNK = 2000
+LIST_CHUNK = 300
+SOURCE_CHUNK_CHARS = 600_000
 _MAPS = ("resource_tags", "resource_costs")
+_SAFE_ID = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
+
+
+def _check_id(value: str) -> str:
+    if not _SAFE_ID.match(value or ""):
+        raise ValueError(f"Invalid identifier: {value!r}")
+    return value
 
 
 def data_dir() -> Path:
@@ -83,6 +95,15 @@ class Store(ABC):
 
     @abstractmethod
     async def save_remediation(self, finding_id: str, record: dict[str, Any]) -> None: ...
+
+    @abstractmethod
+    async def save_iac_review(self, review: IacReview) -> None: ...
+
+    @abstractmethod
+    async def load_iac_review(self, review_id: str) -> IacReview | None: ...
+
+    @abstractmethod
+    async def list_iac_reviews(self, limit: int = 50) -> list[dict[str, Any]]: ...
 
     async def load_latest(self) -> ScanResult | None:
         scan_id = await self.latest_scan_id()
@@ -154,6 +175,20 @@ class FileStore(Store):
     async def save_remediation(self, finding_id: str, record: dict[str, Any]) -> None:
         self._write(self.directory / "remediation" / f"{finding_id}.json", json.dumps(record, default=str))
 
+    async def save_iac_review(self, review: IacReview) -> None:
+        folder = self.directory / "iac"
+        self._write(folder / f"{_check_id(review.review_id)}.json", review.model_dump_json())
+        for old in sorted(folder.glob("iac-*.json"))[:-KEEP_IAC_REVIEWS]:
+            old.unlink(missing_ok=True)
+
+    async def load_iac_review(self, review_id: str) -> IacReview | None:
+        path = self.directory / "iac" / f"{_check_id(review_id)}.json"
+        return IacReview.model_validate_json(path.read_text(encoding="utf-8")) if path.exists() else None
+
+    async def list_iac_reviews(self, limit: int = 50) -> list[dict[str, Any]]:
+        paths = sorted((self.directory / "iac").glob("iac-*.json"), reverse=True)[:limit]
+        return [review_index_entry(IacReview.model_validate_json(p.read_text(encoding="utf-8"))) for p in paths]
+
 
 class CosmosStore(Store):
     """One container (partition key /pk): scan data in 'scan:<id>' partitions, plus 'state', 'scans', 'remediation'."""
@@ -221,6 +256,49 @@ class CosmosStore(Store):
 
     async def save_remediation(self, finding_id: str, record: dict[str, Any]) -> None:
         await self.client.upsert({"id": finding_id, "pk": "remediation", "ttl": SCAN_TTL_S, **record}, "remediation")
+
+    async def save_iac_review(self, review: IacReview) -> None:
+        pk = f"iac:{_check_id(review.review_id)}"
+        header = review.model_dump(mode="json", exclude={"failures", "resources", "sources"})
+        items: list[dict[str, Any]] = [{"id": "header", "type": "review", **header}]
+        for name in ("failures", "resources"):
+            values = [value.model_dump(mode="json") for value in getattr(review, name)]
+            for start in range(0, len(values), LIST_CHUNK):
+                items.append({"id": f"{name}-{start // LIST_CHUNK:04d}", "type": name, "data": values[start : start + LIST_CHUNK]})
+        chunk: dict[str, str] = {}
+        size = 0
+        for path, text in sorted(review.sources.items()):
+            if chunk and size + len(text) > SOURCE_CHUNK_CHARS:
+                items.append({"id": f"sources-{len(items):04d}", "type": "sources", "data": chunk})
+                chunk, size = {}, 0
+            chunk[path] = text
+            size += len(text)
+        if chunk:
+            items.append({"id": f"sources-{len(items):04d}", "type": "sources", "data": chunk})
+        await asyncio.gather(*(self.client.upsert({**item, "pk": pk, "ttl": SCAN_TTL_S}, pk) for item in items))
+        await self.client.upsert(
+            {"id": review.review_id, "pk": "iac-reviews", "ttl": SCAN_TTL_S, **review_index_entry(review)}, "iac-reviews"
+        )
+
+    async def load_iac_review(self, review_id: str) -> IacReview | None:
+        items = await self.client.query("SELECT * FROM c", f"iac:{_check_id(review_id)}")
+        header = next((item for item in items if item.get("type") == "review"), None)
+        if header is None:
+            return None
+        fields = {k: v for k, v in header.items() if not k.startswith("_") and k not in ("id", "pk", "type", "ttl")}
+        lists: dict[str, list] = {"failures": [], "resources": []}
+        sources: dict[str, str] = {}
+        for item in sorted(items, key=lambda i: i.get("id", "")):
+            if item.get("type") in lists:
+                lists[item["type"]].extend(item.get("data") or [])
+            elif item.get("type") == "sources":
+                sources.update(item.get("data") or {})
+        return IacReview.model_validate({**fields, **lists, "sources": sources})
+
+    async def list_iac_reviews(self, limit: int = 50) -> list[dict[str, Any]]:
+        items = await self.client.query("SELECT * FROM c", "iac-reviews")
+        entries = [{k: v for k, v in item.items() if not k.startswith("_") and k not in ("id", "pk", "ttl")} for item in items]
+        return sorted(entries, key=lambda e: e["created_at"], reverse=True)[:limit]
 
 
 class ApiStore(Store):
@@ -293,6 +371,24 @@ class ApiStore(Store):
 
     async def save_remediation(self, finding_id: str, record: dict[str, Any]) -> None:
         await self._call("PUT", f"/api/store/remediation/{finding_id}", content=json.dumps(record, default=str))
+
+    async def save_iac_review(self, review: IacReview) -> None:
+        await self._call("POST", "/api/store/iac", content=review.model_dump_json())
+
+    async def load_iac_review(self, review_id: str) -> IacReview | None:
+        result = await self._call("GET", f"/api/store/iac/{_check_id(review_id)}")
+        return IacReview.model_validate(result) if result else None
+
+    async def list_iac_reviews(self, limit: int = 50) -> list[dict[str, Any]]:
+        return await self._call("GET", "/api/store/iac", params={"limit": limit}) or []
+
+    async def start_iac_review(self, files: dict[str, str], name: str, baseline: str) -> dict[str, Any]:
+        """Ask the dashboard, which has the Bicep CLI and PSRule for Azure, to review the files."""
+        body = json.dumps({"files": files, "name": name, "baseline": baseline})
+        return await self._call("POST", "/api/iac/reviews/inline", content=body)
+
+    async def iac_review_status(self, review_id: str) -> dict[str, Any] | None:
+        return await self._call("GET", f"/api/iac/reviews/{_check_id(review_id)}/status")
 
 
 def create_store(credential: Any = None) -> Store:

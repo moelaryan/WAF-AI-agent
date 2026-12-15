@@ -1,10 +1,12 @@
-"""Agent tools that expose scans, the goal profile, prioritization, and remediation context to the model."""
+"""Agent tools that expose scans, the goal profile, prioritization, remediation context, and IaC reviews to the model."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import os
+import posixpath
+import time
 from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
 
@@ -14,12 +16,13 @@ from pydantic import Field, ValidationError
 from .applications import build_index, discover
 from .arm import ArmClient
 from .config import subscription_ids_from_env
+from .iac import IacError, IacReview, analyze, analyzer_available, normalize_files, review_summary, validate_references
 from .models import Pillar, ScanResult
 from .prioritize import application_report, architecture_insights, rank_recommendations
 from .profile import Application, Criticality, Priority, Profile
 from .remediation import remediation_context
 from .scanner import run_scan
-from .store import Store, create_store
+from .store import ApiStore, Store, create_store
 from .summary import build_summary, compact, filter_findings, group_findings
 from .themes import theme_for
 
@@ -351,6 +354,122 @@ async def get_remediation_context(
         return _dump(await remediation_context(arm, scan, finding))
 
 
+# Infrastructure as Code review ----------------------------------------------------------------------
+
+BaselineName = Literal[
+    "Azure.Default", "Azure.Pillar.Reliability", "Azure.Pillar.Security", "Azure.Pillar.CostOptimization",
+    "Azure.Pillar.OperationalExcellence", "Azure.Pillar.PerformanceEfficiency", "Azure.MCSB.v1",
+]
+IAC_WAIT_S = 240
+SOURCE_LINES = 200
+
+
+def _iac_view(review: IacReview, profile: Profile, pillar: str | None, limit: int, offset: int) -> dict[str, Any]:
+    summary = review_summary(review, profile)
+    items = summary.pop("recommendations")
+    if pillar:
+        items = [item for item in items if item["pillar"].lower() == pillar.lower()]
+    for item in items:
+        item["targets"] = item["targets"][:10]
+    summary.pop("resource_list")
+    summary["resources_evaluated"] = [f"{r.type} {r.name}" + (f" (module {'/'.join(r.module_path)})" if r.module_path else "")
+                                      for r in review.resources][:50]
+    return {**summary, "recommendations": _page(items, limit, offset)}
+
+
+@tool(approval_mode="never_require")
+async def review_iac(
+    files: Annotated[dict[str, str], Field(description="Map of relative file path to file content, e.g. {'main.bicep': '...', 'modules/sql.bicep': '...'}. Bicep, .bicepparam, and ARM JSON only.")],
+    baseline: Annotated[BaselineName, Field(description="Rule set: Azure.Default (all pillars) or a single-pillar baseline.")] = "Azure.Default",
+    name: Annotated[str, Field(description="Short name for the review.")] = "chat",
+) -> str:
+    """Review Bicep or ARM templates before deployment with PSRule for Azure (rules mapped to the
+    Well-Architected pillars). Takes about 30-90 seconds. Returns failed rules ranked against the goal
+    profile, with affected resources and the parameters that got placeholder values."""
+    try:
+        files = normalize_files(files)
+        validate_references(files)
+    except IacError as exc:
+        return _dump({"error": str(exc)})
+    store = _store_instance()
+    if isinstance(store, ApiStore):
+        started = await store.start_iac_review(files, name[:80], baseline)
+        review_id = (started or {}).get("review_id")
+        if not review_id:
+            return _dump({"error": "The dashboard didn't start the review.", "detail": started})
+        deadline = time.monotonic() + IAC_WAIT_S
+        status: dict[str, Any] | None = None
+        while time.monotonic() < deadline:
+            await asyncio.sleep(5)
+            status = await store.iac_review_status(review_id)
+            if status and status.get("status") != "running":
+                break
+        if not status or status.get("status") == "running":
+            return _dump({"review_id": review_id, "status": "running", "note": "Still running; call get_iac_review later."})
+        review = await store.load_iac_review(review_id)
+    elif analyzer_available()[0]:
+        review = await asyncio.to_thread(analyze, files, name[:80], baseline)
+        await store.save_iac_review(review)
+    else:
+        return _dump({"error": "IaC review runs in the dashboard (it needs the Bicep CLI and PSRule for Azure), and WAF_STORE_URL isn't set."})
+    if review is None:
+        return _dump({"error": "The review finished but couldn't be loaded."})
+    if review.status != "completed":
+        return _dump({"review_id": review.review_id, "status": review.status, "error": review.error, "compile_errors": review.compile_errors})
+    return _dump(_iac_view(review, await _current_profile(), None, 15, 0))
+
+
+@tool(approval_mode="never_require")
+async def list_iac_reviews() -> str:
+    """List recent IaC reviews (uploaded on the dashboard or run from chat) with their failure counts."""
+    return _dump(await _store_instance().list_iac_reviews(limit=20))
+
+
+@tool(approval_mode="never_require")
+async def get_iac_review(
+    review_id: Annotated[str, Field(description="Review ID, e.g. 'iac-20261215-190000-ab12'.")],
+    pillar: Annotated[PillarName | None, Field(description="Only rules for this pillar.")] = None,
+    limit: Annotated[int, Field(description="Maximum rules to return (1-50).")] = 15,
+    offset: Annotated[int, Field(description="Number of rules to skip, for paging.")] = 0,
+) -> str:
+    """Results of an IaC review: failed PSRule rules grouped across resources and ranked against the goal
+    profile (with reasons, affected resources, template and module), files, entry points, placeholder
+    parameters, compile errors, and trade-offs."""
+    try:
+        review = await _store_instance().load_iac_review(review_id.strip())
+    except ValueError as exc:
+        return _dump({"error": str(exc)})
+    if review is None:
+        return _dump({"error": f"No IaC review {review_id}. Call list_iac_reviews."})
+    if review.status != "completed":
+        return _dump({"review_id": review.review_id, "status": review.status, "error": review.error, "compile_errors": review.compile_errors})
+    return _dump(_iac_view(review, await _current_profile(), pillar, limit, offset))
+
+
+@tool(approval_mode="never_require")
+async def get_iac_source(
+    review_id: Annotated[str, Field(description="Review ID.")],
+    path: Annotated[str, Field(description="File path as listed in the review, e.g. 'modules/sql.bicep'.")],
+    start_line: Annotated[int, Field(description="First line to return (1-based).")] = 1,
+    max_lines: Annotated[int, Field(description="Maximum lines to return (1-200).")] = 200,
+) -> str:
+    """Return lines of an uploaded IaC file with line numbers, so fixes can reference exact code."""
+    try:
+        review = await _store_instance().load_iac_review(review_id.strip())
+    except ValueError as exc:
+        return _dump({"error": str(exc)})
+    if review is None:
+        return _dump({"error": f"No IaC review {review_id}."})
+    text = review.sources.get(posixpath.normpath(path.strip().replace("\\", "/")))
+    if text is None:
+        return _dump({"error": f"No file {path!r} in the review.", "files": review.files})
+    lines = text.splitlines()
+    start = max(1, start_line)
+    end = min(len(lines), start + max(1, min(max_lines, SOURCE_LINES)) - 1)
+    numbered = "\n".join(f"{n:4}: {lines[n - 1]}" for n in range(start, end + 1))
+    return _dump({"path": path, "total_lines": len(lines), "start_line": start, "end_line": end, "text": numbered})
+
+
 TOOLS = [
     run_environment_scan,
     get_scan_summary,
@@ -367,4 +486,8 @@ TOOLS = [
     discover_applications,
     define_application,
     remove_application,
+    review_iac,
+    list_iac_reviews,
+    get_iac_review,
+    get_iac_source,
 ]

@@ -34,6 +34,7 @@ class Source(str, Enum):
     DEFENDER = "Microsoft Defender for Cloud"
     APRL = "Azure Proactive Resiliency Library"
     RULES = "WAF agent rules"
+    IAC = "PSRule for Azure"
 
 
 class Finding(BaseModel):

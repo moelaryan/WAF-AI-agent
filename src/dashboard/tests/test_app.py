@@ -1,10 +1,12 @@
 import asyncio
+import io
 import json
 import os
 import sys
 import tempfile
 import time
 import unittest
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -12,12 +14,12 @@ from unittest import mock
 import httpx
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT), str(ROOT.parent / "well-architected-agent")]
+sys.path[:0] = [str(ROOT), str(ROOT.parent / "well-architected-agent"), str(Path(__file__).resolve().parent)]
 
 from fastapi.testclient import TestClient  # noqa: E402
 
 import app as dashboard  # noqa: E402
-from agent_client import AgentClient, output_text  # noqa: E402
+from agent_client import AgentClient, AgentError, output_text  # noqa: E402
 from render import split_sections, to_html  # noqa: E402
 from waf.models import Finding, Pillar, ScanResult, Severity, Source  # noqa: E402
 from waf.profile import Profile  # noqa: E402
@@ -25,6 +27,14 @@ from waf.store import ApiStore, FileStore  # noqa: E402
 
 SUB = "00000000-0000-0000-0000-000000000001"
 HEADERS = {"X-WAF-Client": "dashboard"}
+
+
+def make_zip(entries: dict[str, str]) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, text in entries.items():
+            archive.writestr(name, text)
+    return buffer.getvalue()
 
 
 def sample_scan() -> ScanResult:
@@ -196,6 +206,78 @@ class StoreApiTests(DashboardCase):
         self.assertEqual(self.client.post("/api/store/scans", content="{}", headers=HEADERS).status_code, 422)
 
 
+class IacRouteTests(DashboardCase):
+    def fake_analyze(self, files, name, baseline, review_id):
+        from tests_support import sample_iac_review
+
+        review = sample_iac_review(review_id)
+        review.name, review.baseline, review.sources = name, baseline, files
+        review.files = sorted(files)
+        return review
+
+    def wait(self, url):
+        for _ in range(100):
+            state = self.client.get(url).json()
+            if state["status"] not in ("running", "generating"):
+                return state
+            time.sleep(0.05)
+        self.fail(f"{url} didn't finish")
+
+    def test_upload_review_and_agent_review(self):
+        upload = make_zip({"proj/main.bicep": "param a string", "proj/modules/sql.bicep": "param b string"})
+        with mock.patch.object(dashboard, "analyzer_available", return_value=(True, "")), \
+                mock.patch.object(dashboard, "analyze", self.fake_analyze):
+            started = self.client.post("/api/iac/reviews", params={"name": "proj.zip", "baseline": "Azure.Pillar.Security"},
+                                       content=upload, headers={**HEADERS, "Content-Type": "application/octet-stream"}).json()
+            review_id = started["review_id"]
+            self.assertEqual(self.wait(f"/api/iac/reviews/{review_id}/status")["status"], "completed")
+        listing = self.client.get("/api/iac/reviews").json()
+        self.assertEqual(listing["reviews"][0]["review_id"], review_id)
+        detail = self.client.get(f"/api/iac/reviews/{review_id}").json()
+        self.assertEqual(detail["file_list"], ["main.bicep", "modules/sql.bicep"])
+        self.assertEqual(detail["baseline"], "Azure.Pillar.Security")
+        self.assertEqual(self.client.get(f"/api/iac/reviews/{review_id}/source", params={"path": "main.bicep"}).json()["text"], "param a string")
+        self.assertEqual(self.client.get(f"/api/iac/reviews/{review_id}/source", params={"path": "../x"}).status_code, 404)
+
+        dashboard.state.agent.text = "## Summary\nA web app.\n## Top risks\n1. TLS\n## Recommended changes\n```bicep\nx\n```\n## Trade-offs and gaps\nCost."
+        self.assertEqual(self.client.post(f"/api/iac/reviews/{review_id}/agent-review", json={}, headers=HEADERS).json()["status"], "generating")
+        ready = self.wait(f"/api/iac/reviews/{review_id}/agent-review")
+        self.assertEqual(set(ready["tabs"]), {"summary", "risks", "changes", "tradeoffs"})
+        self.assertIn(review_id, dashboard.state.agent.calls[-1][0])
+
+    def test_inline_and_sample_reviews(self):
+        with mock.patch.object(dashboard, "analyzer_available", return_value=(True, "")), \
+                mock.patch.object(dashboard, "analyze", self.fake_analyze):
+            inline = self.client.post("/api/iac/reviews/inline", json={"files": {"main.bicep": "param a string"}, "name": "chat"}, headers=HEADERS)
+            self.assertEqual(inline.status_code, 202)
+            sample = self.client.post("/api/iac/reviews/sample", json={}, headers=HEADERS).json()
+            self.wait(f"/api/iac/reviews/{sample['review_id']}/status")
+        sample_files = self.client.get(f"/api/iac/reviews/{sample['review_id']}").json()["file_list"]
+        self.assertEqual(sample_files, ["main.bicep", "modules/keyvault.bicep", "modules/sql.bicep"])
+
+    def test_rejections(self):
+        with mock.patch.object(dashboard, "analyzer_available", return_value=(False, "IaC review needs pwsh")):
+            self.assertEqual(self.client.post("/api/iac/reviews/inline", json={"files": {"main.bicep": "x"}}, headers=HEADERS).status_code, 503)
+        with mock.patch.object(dashboard, "analyzer_available", return_value=(True, "")):
+            bad_ref = {"files": {"main.bicep": "var x = loadTextContent('../../etc/passwd')"}}
+            self.assertEqual(self.client.post("/api/iac/reviews/inline", json=bad_ref, headers=HEADERS).status_code, 422)
+            self.assertEqual(self.client.post("/api/iac/reviews/inline", json={"files": {"main.bicep": "x"}, "baseline": "Nope"},
+                                              headers=HEADERS).status_code, 422)
+            self.assertEqual(self.client.post("/api/iac/reviews", params={"name": "a.zip"}, content=b"PK\x03\x04junk",
+                                              headers=HEADERS).status_code, 422)
+            self.assertEqual(self.client.post("/api/iac/reviews", params={"name": "a.bicep"}, content=b"x").status_code, 403)
+        self.assertEqual(self.client.get("/api/iac/reviews/iac-missing").status_code, 404)
+        self.assertEqual(self.client.get("/api/iac/reviews/..%2Fprofile").status_code, 404)
+
+    def test_store_routes_for_the_agent(self):
+        from tests_support import sample_iac_review
+
+        review = sample_iac_review("iac-20260101-000000-beef")
+        self.assertEqual(self.client.post("/api/store/iac", content=review.model_dump_json(), headers=HEADERS).status_code, 201)
+        self.assertEqual(self.client.get("/api/store/iac").json()[0]["review_id"], review.review_id)
+        self.assertEqual(self.client.get(f"/api/store/iac/{review.review_id}").json()["sources"], review.sources)
+
+
 class RenderTests(unittest.TestCase):
     def test_markdown_is_sanitized(self):
         html = to_html("<script>alert(1)</script>\n\n[x](javascript:alert(1)) [ok](https://learn.microsoft.com)")
@@ -242,6 +324,25 @@ class AgentClientTests(unittest.TestCase):
 
     def test_output_text_ignores_tool_calls(self):
         self.assertEqual(output_text({"output": [{"type": "mcp_call"}, {"type": "message", "content": [{"type": "output_text", "text": "A"}]}]}), "A")
+
+    def test_retries_rate_limited_one_shot_requests(self):
+        responses = iter([
+            {"status": "failed", "error": {"message": "Model deployment rate limit exceeded."}},
+            {"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}]},
+            {"status": "failed", "error": {"message": "Model deployment rate limit exceeded."}},
+        ])
+
+        class Cred:
+            def get_token(self, scope):
+                from azure.core.credentials import AccessToken
+                return AccessToken("tok", int(time.time()) + 3600)
+
+        endpoint = "https://x.services.ai.azure.com/api/projects/p/agents/a/endpoint/protocols/openai/responses?api-version=v1"
+        client = AgentClient(endpoint, Cred(), transport=httpx.MockTransport(lambda request: httpx.Response(200, json=next(responses))))
+        with mock.patch("agent_client.asyncio.sleep", new=mock.AsyncMock()):
+            self.assertEqual(asyncio.run(client.respond("fix it"))[0], "ok")
+            with self.assertRaises(AgentError):
+                asyncio.run(client.respond("chat turn", "conv_1"))
 
 
 if __name__ == "__main__":

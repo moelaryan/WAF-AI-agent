@@ -12,6 +12,7 @@ This project was built with the microsoft-foundry skill. Before working on or an
 - `src/well-architected-agent/waf/` — reasoning: `profile.py` (goals and applications), `prioritize.py` (scoring and the three recommendation levels), `themes.py` (architecture themes and trade-offs), `remediation.py` (live config and API versions for fixes)
 - `src/well-architected-agent/profile.json` — deployed goal profile; git-ignored because it names resource groups (template: `profile.example.json`)
 - `src/well-architected-agent/waf/store.py` — storage backends: local files, Cosmos DB (`cosmos.py`, REST with Entra auth), and the dashboard store API (used by the hosted agent)
+- `src/well-architected-agent/waf/iac.py` and `psrule.ps1` — pre-deployment IaC review: upload validation, Bicep compilation, PSRule for Azure, result mapping and ranking; runs only where pwsh, PSRule.Rules.Azure, and Bicep exist (the dashboard image)
 - `src/dashboard/` — FastAPI dashboard (`app.py`), agent client, Markdown rendering, static single-page UI; tests in `src/dashboard/tests`
 - `infra/dashboard/` — Bicep layer: VNet, private Cosmos DB, Container Apps environment, dashboard, scheduled scan job, registry, role assignments; `infra/foundry` is the Foundry layer (synthesized by the `microsoft.foundry` provider)
 - `scripts/` — azd hooks for dashboard sign-in and the scan job image, plus `sync_aprl.py`
@@ -39,3 +40,4 @@ azd ai agent invoke "your message"         # Invoke the deployed agent
 - Don't add runtime dependencies without regenerating `uv.lock` against public PyPI; the Foundry remote build installs from it.
 - Data services in the target subscription are forced private: Cosmos DB is reachable only from the dashboard's VNet. The hosted agent uses the dashboard's store API; don't point it at Cosmos DB directly.
 - The dashboard must keep sign-in (`WAF_REQUIRE_AUTH=true`), the cross-site request header check, and the strict Content-Security-Policy; render model output only through `render.to_html`.
+- Uploaded IaC is untrusted: keep `validate_references`, the upload limits, and `scrubbed_env` for the compiler and PSRule. Pin tool versions in `src/dashboard/Dockerfile`.
