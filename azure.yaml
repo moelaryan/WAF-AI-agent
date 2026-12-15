@@ -25,6 +25,7 @@ services:
             remediation as Azure portal steps, Azure CLI commands, and Bicep changes.
         env:
             AZURE_AI_MODEL_DEPLOYMENT_NAME: ${AZURE_AI_MODEL_DEPLOYMENT_NAME}
+            WAF_SUBSCRIPTION_IDS: ${WAF_SUBSCRIPTION_IDS}
             PYTHONNOUSERSITE: "1"
         host: azure.ai.agent
         kind: hosted

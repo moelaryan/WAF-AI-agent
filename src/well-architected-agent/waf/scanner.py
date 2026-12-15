@@ -1,0 +1,127 @@
+"""Runs all collectors, then merges, de-duplicates, enriches, and ranks findings."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from collections import defaultdict
+from collections.abc import Awaitable, Callable
+from datetime import datetime, timezone
+from typing import Any, TypeVar
+
+from azure.core.credentials import TokenCredential
+
+from .arm import ArmClient
+from .collectors import CollectorOutput, ScanContext, advisor, aprl, cost, defender, rules
+from .collectors.inventory import collect_inventory
+from .dedupe import find_duplicate
+from .models import PILLAR_ORDER, SEVERITY_RANK, CollectorStatus, Finding, ScanResult, Source
+
+logger = logging.getLogger(__name__)
+T = TypeVar("T")
+
+FINDING_COLLECTORS: dict[str, Callable[[ArmClient, ScanContext], Awaitable[CollectorOutput]]] = {
+    "Azure Advisor": advisor.collect,
+    "Microsoft Defender for Cloud": defender.collect,
+    "Azure Proactive Resiliency Library": aprl.collect,
+    "WAF agent rules": rules.collect,
+}
+
+
+async def _timed(name: str, call: Callable[[], Awaitable[T]]) -> tuple[CollectorStatus, T | None]:
+    started = time.perf_counter()
+    try:
+        result = await call()
+    except Exception as exc:
+        logger.exception("collector %s failed", name)
+        return CollectorStatus(name=name, ok=False, error=str(exc)[:500], duration_s=round(time.perf_counter() - started, 1)), None
+    status = CollectorStatus(name=name, ok=True, duration_s=round(time.perf_counter() - started, 1))
+    if isinstance(result, CollectorOutput):
+        status.findings = len(result.findings)
+        status.notes = result.notes
+    return status, result
+
+
+def sort_key(finding: Finding) -> tuple[Any, ...]:
+    return (-SEVERITY_RANK[finding.severity], -(finding.monthly_savings or 0), PILLAR_ORDER.index(finding.pillar), finding.title)
+
+
+def merge_findings(outputs: list[CollectorOutput], cost_by_resource: dict[str, float], currency: str | None) -> list[Finding]:
+    findings: dict[str, Finding] = {}
+    for output in outputs:
+        for finding in output.findings:
+            findings.setdefault(finding.id, finding)
+
+    advisor_by_resource: dict[str, list[Finding]] = defaultdict(list)
+    for finding in findings.values():
+        if finding.source == Source.ADVISOR:
+            advisor_by_resource[finding.resource_id.lower()].append(finding)
+
+    merged: list[Finding] = []
+    for finding in findings.values():
+        same_resource = advisor_by_resource.get(finding.resource_id.lower(), [])
+        # Custom rules only fill gaps, so any Advisor finding on the same resource and pillar wins.
+        if finding.source == Source.RULES and any(a.pillar == finding.pillar for a in same_resource):
+            continue
+        if finding.source == Source.APRL and (primary := find_duplicate(finding, same_resource)):
+            primary.evidence.setdefault("also_reported_by", []).append(f"{finding.source.value} {finding.rule_id}")
+            continue
+        merged.append(finding)
+
+    for finding in merged:
+        resource_cost = cost_by_resource.get(finding.resource_id.lower())
+        if resource_cost is None:
+            continue
+        finding.monthly_cost = round(resource_cost, 2)
+        rule = rules.RULES_BY_ID.get(finding.rule_id) if finding.source == Source.RULES else None
+        if rule and rule.savings_is_resource_cost and finding.monthly_savings is None and resource_cost > 0:
+            finding.monthly_savings = round(resource_cost, 2)
+        if finding.currency is None and currency:
+            finding.currency = currency
+    return sorted(merged, key=sort_key)
+
+
+async def run_scan(subscription_ids: list[str], credential: TokenCredential | None = None, arm: ArmClient | None = None) -> ScanResult:
+    if not subscription_ids:
+        raise ValueError("No subscription IDs configured to scan.")
+    started_at = datetime.now(timezone.utc)
+    owns_client = arm is None
+    if arm is None:
+        if credential is None:
+            from azure.identity import DefaultAzureCredential
+
+            credential = DefaultAzureCredential()
+        arm = ArmClient(credential)
+    try:
+        inventory_status, inventory = await _timed("Resource inventory", lambda: collect_inventory(arm, subscription_ids))
+        context = ScanContext(subscription_ids=subscription_ids, resource_types=inventory or {})
+        results = await asyncio.gather(
+            *(_timed(name, lambda c=collect: c(arm, context)) for name, collect in FINDING_COLLECTORS.items()),
+            _timed("Azure Cost Management", lambda: cost.collect(arm, subscription_ids)),
+        )
+    finally:
+        if owns_client:
+            await arm.aclose()
+
+    *finding_results, (cost_status, cost_data) = results
+    outputs = [output for _, output in finding_results if output is not None]
+    if cost_data is not None:
+        cost_status.notes = f"{cost_data.summary.currency} {cost_data.summary.total:,.2f} over {cost.LOOKBACK_DAYS} days"
+    findings = merge_findings(
+        outputs,
+        cost_data.by_resource if cost_data else {},
+        cost_data.summary.currency if cost_data else None,
+    )
+    completed_at = datetime.now(timezone.utc)
+    return ScanResult(
+        scan_id=f"scan-{completed_at:%Y%m%d-%H%M%S}",
+        started_at=started_at,
+        completed_at=completed_at,
+        subscription_ids=subscription_ids,
+        resource_count=sum(context.resource_types.values()),
+        resource_types=context.resource_types,
+        findings=findings,
+        collectors=[inventory_status, *(status for status, _ in finding_results), cost_status],
+        cost=cost_data.summary if cost_data else None,
+    )
