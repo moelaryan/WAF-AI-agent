@@ -1,0 +1,16 @@
+# azd environments (contain subscription IDs and endpoints)
+.azure
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+
+# Local secrets and settings
+.env
+.env.*
+!.env.example
+
+# Scan output - never commit data from customer or internal environments
+scans/
+*.findings.json
