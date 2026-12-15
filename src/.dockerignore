@@ -1,0 +1,9 @@
+**/.venv
+**/__pycache__
+**/*.pyc
+**/.env
+**/.env.*
+**/tests
+well-architected-agent/profile.json
+well-architected-agent/uv.lock
+well-architected-agent/.foundry

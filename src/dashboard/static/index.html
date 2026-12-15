@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Azure Well-Architected Agent</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true"></span>
+      <div>
+        <div class="title">Azure Well-Architected Agent</div>
+        <div class="subtitle" id="scan-meta">Loading…</div>
+      </div>
+    </div>
+    <nav class="tabs" aria-label="Sections">
+      <a href="#/overview" data-route="overview">Overview</a>
+      <a href="#/recommendations" data-route="recommendations">Recommendations</a>
+      <a href="#/applications" data-route="applications">Applications</a>
+      <a href="#/architecture" data-route="architecture">Architecture</a>
+      <a href="#/profile" data-route="profile">Goals &amp; apps</a>
+    </nav>
+    <div class="actions">
+      <button id="scan-button" class="primary" type="button">Run scan</button>
+      <button id="chat-toggle" type="button" aria-controls="chat" aria-expanded="false">Ask the agent</button>
+      <span class="user" id="user"></span>
+    </div>
+  </header>
+
+  <main id="view" tabindex="-1"></main>
+
+  <aside id="chat" class="chat" aria-label="Chat with the agent" hidden>
+    <div class="chat-head">
+      <strong>Ask the Well-Architected Agent</strong>
+      <div>
+        <button id="chat-new" type="button" class="link">New chat</button>
+        <button id="chat-close" type="button" class="link" aria-label="Close chat">✕</button>
+      </div>
+    </div>
+    <div id="chat-log" class="chat-log" aria-live="polite"></div>
+    <form id="chat-form" class="chat-form">
+      <textarea id="chat-input" rows="3" maxlength="4000" placeholder="e.g. What should I fix first for Tenova?" required></textarea>
+      <button class="primary" type="submit">Send</button>
+    </form>
+  </aside>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+  <footer class="footer">AI-generated recommendations can be incomplete or wrong. Review every change before applying it; the agent never changes your environment.</footer>
+</body>
+</html>

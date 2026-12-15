@@ -52,8 +52,9 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(profile.applications[0].resource_groups, ["rg-shop"])
         self.assertNotIn(Pillar.PERFORMANCE, profile.active_pillars())
         with tempfile.TemporaryDirectory() as tmp:
-            store.save_profile(profile, Path(tmp))
-            loaded = store.load_profile(Path(tmp), bundled=Path(tmp) / "missing.json")
+            file_store = store.FileStore(Path(tmp))
+            asyncio.run(file_store.save_profile(profile))
+            loaded = asyncio.run(file_store.load_profile(bundled=Path(tmp) / "missing.json"))
         self.assertEqual(loaded.goal(Pillar.PERFORMANCE).priority, Priority.OFF)
         self.assertIsNotNone(loaded.application("SHOP"))
 
@@ -62,14 +63,14 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(profile.goal(Pillar.SECURITY).priority, Priority.HIGH)
         self.assertEqual(profile.goal(Pillar.COST).priority, Priority.MEDIUM)
 
-    def test_bundled_profile_seeds_sessions(self):
+    def test_bundled_profile_seeds_the_store(self):
         with tempfile.TemporaryDirectory() as tmp:
             bundled = Path(tmp) / "bundled.json"
             bundled.write_text(Profile(cost_reduction_target_percent=30).model_dump_json(), encoding="utf-8")
-            session = Path(tmp) / "session"
-            self.assertEqual(store.load_profile(session, bundled).cost_reduction_target_percent, 30)
-            store.save_profile(Profile(cost_reduction_target_percent=10), session)
-            self.assertEqual(store.load_profile(session, bundled).cost_reduction_target_percent, 10)
+            file_store = store.FileStore(Path(tmp) / "session")
+            self.assertEqual(asyncio.run(file_store.load_profile(bundled)).cost_reduction_target_percent, 30)
+            asyncio.run(file_store.save_profile(Profile(cost_reduction_target_percent=10)))
+            self.assertEqual(asyncio.run(file_store.load_profile(bundled)).cost_reduction_target_percent, 10)
 
 
 class ApplicationTests(unittest.TestCase):

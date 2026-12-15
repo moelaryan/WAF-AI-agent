@@ -1,0 +1,440 @@
+"""Azure Well-Architected dashboard: profile, ranked recommendations, remediation, and chat.
+
+Reads and writes the same store as the hosted agent (Cosmos DB in Azure, local files for development),
+runs scans with its own read-only identity, and calls the hosted agent for remediation and chat.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, ValidationError
+from starlette.middleware.base import BaseHTTPMiddleware
+
+from waf.applications import build_index, discover
+from waf.config import subscription_ids_from_env
+from waf.models import ScanResult
+from waf.prioritize import application_report, architecture_insights, build_groups, rank_recommendations, score_group
+from waf.profile import Profile
+from waf.scanner import run_scan
+from waf.store import Store, create_store
+from waf.summary import build_summary, compact
+from waf.themes import theme_for
+
+from agent_client import AgentClient, AgentError
+from render import split_sections, to_html
+
+logger = logging.getLogger("dashboard")
+STATIC = Path(__file__).resolve().parent / "static"
+CLIENT_HEADER = "x-waf-client"
+REMEDIATION_PROMPT = """\
+Generate remediation for finding {finding_id}. First call get_remediation_context for it, then verify syntax
+with the Microsoft Learn tools. Cover all {affected} affected resources where practical.
+Answer with exactly these level-2 sections, in this order, and nothing before the first one:
+## Azure portal
+## Azure CLI
+## Bicep
+## Notes
+Put prerequisites, trade-offs against the user's goals, effort, and how to verify the fix under Notes."""
+
+
+class State:
+    def __init__(self) -> None:
+        self.store: Store | None = None
+        self.agent: AgentClient | None = None
+        self.credential: Any = None
+        self.latest: ScanResult | None = None
+        self.scan_task: asyncio.Task | None = None
+        self.scan_status: dict[str, Any] = {"running": False}
+        self.remediation_tasks: dict[str, asyncio.Task] = {}
+        self.remediation_errors: dict[str, str] = {}
+
+
+state = State()
+
+
+def _credential() -> Any:
+    if state.credential is None:
+        from azure.identity import DefaultAzureCredential
+
+        state.credential = DefaultAzureCredential()
+    return state.credential
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    state.store = create_store(_credential() if os.environ.get("WAF_COSMOS_ENDPOINT") else None)
+    if endpoint := os.environ.get("WAF_AGENT_ENDPOINT"):
+        state.agent = AgentClient(endpoint, _credential())
+    yield
+    await state.store.aclose()
+    if state.agent:
+        await state.agent.aclose()
+
+
+class SecurityMiddleware(BaseHTTPMiddleware):
+    """Require the Container Apps sign-in when configured, and a custom header on state-changing calls.
+
+    Browsers can't add custom headers to cross-site requests without a CORS preflight, which this app
+    never grants, so the header blocks cross-site request forgery.
+    """
+
+    async def dispatch(self, request: Request, call_next):
+        if request.url.path == "/healthz":
+            return await call_next(request)
+        if os.environ.get("WAF_REQUIRE_AUTH", "").lower() == "true" and not request.headers.get("x-ms-client-principal-id"):
+            return JSONResponse({"detail": "Sign-in required."}, status_code=401)
+        if request.method not in ("GET", "HEAD", "OPTIONS") and request.headers.get(CLIENT_HEADER) != "dashboard":
+            return JSONResponse({"detail": "Missing client header."}, status_code=403)
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        response.headers.setdefault("Cache-Control", "no-cache")
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; frame-ancestors 'none'",
+        )
+        return response
+
+
+app = FastAPI(title="Azure Well-Architected Agent", lifespan=lifespan)
+app.add_middleware(SecurityMiddleware)
+app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+
+async def latest_scan() -> ScanResult | None:
+    scan_id = await state.store.latest_scan_id()
+    if scan_id is None:
+        return None
+    if state.latest is None or state.latest.scan_id != scan_id:
+        state.latest = await state.store.load_scan(scan_id)
+    return state.latest
+
+
+async def require_scan() -> ScanResult:
+    scan = await latest_scan()
+    if scan is None:
+        raise HTTPException(404, "No scan yet. Run a scan first.")
+    return scan
+
+
+def require_agent() -> AgentClient:
+    if state.agent is None:
+        raise HTTPException(503, "The agent endpoint isn't configured (WAF_AGENT_ENDPOINT).")
+    return state.agent
+
+
+@app.get("/healthz")
+async def healthz() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/api/me")
+async def me(request: Request) -> dict[str, Any]:
+    return {
+        "name": request.headers.get("x-ms-client-principal-name") or "local developer",
+        "agent_configured": state.agent is not None,
+        "storage": "Cosmos DB" if os.environ.get("WAF_COSMOS_ENDPOINT") else "local files",
+    }
+
+
+@app.get("/api/summary")
+async def summary() -> dict[str, Any]:
+    scan = await latest_scan()
+    history = await state.store.list_scans(limit=30)
+    result: dict[str, Any] = {"scan_status": state.scan_status, "history": history}
+    if scan is not None:
+        profile = await state.store.load_profile()
+        result["summary"] = build_summary(scan, top_n=5, profile=profile)
+        result["summary"]["completed_at"] = scan.completed_at.isoformat()
+    return result
+
+
+@app.get("/api/recommendations")
+async def recommendations(
+    pillar: str | None = None, application: str | None = None, theme: str | None = None, quick_wins: bool = False
+) -> dict[str, Any]:
+    scan = await require_scan()
+    profile = await state.store.load_profile()
+    items = rank_recommendations(scan, profile, pillar=pillar or None, application=application or None,
+                                 theme=theme or None, quick_wins_only=quick_wins)
+    return {"items": items, "scan_id": scan.scan_id}
+
+
+@app.get("/api/recommendations/detail")
+async def recommendation_detail(source: str, rule_id: str) -> dict[str, Any]:
+    scan = await require_scan()
+    profile = await state.store.load_profile()
+    index = build_index(scan, profile)
+    group = next((g for g in build_groups(scan, index) if g.key == (source, rule_id)), None)
+    if group is None:
+        raise HTTPException(404, "Recommendation not found in the latest scan.")
+    item = score_group(group, scan, profile) or {}
+    first = group.findings[0]
+    findings = [
+        {**compact(f), "applications": [a.name for a in index.apps_for(f.resource_id, f.resource_group)],
+         "monthly_cost": f.monthly_cost, "resource_id": f.resource_id}
+        for f in group.findings
+    ]
+    return {
+        **item,
+        "description": first.description,
+        "guidance": first.recommendation,
+        "learn_more_url": first.learn_more_url,
+        "findings": findings,
+    }
+
+
+@app.get("/api/findings/{finding_id}")
+async def finding_detail(finding_id: str) -> dict[str, Any]:
+    scan = await require_scan()
+    finding = next((f for f in scan.findings if f.id.lower() == finding_id.lower()), None)
+    if finding is None:
+        raise HTTPException(404, "Finding not found in the latest scan.")
+    return {**finding.model_dump(mode="json", exclude_none=True), "theme": theme_for(finding).name}
+
+
+@app.get("/api/applications")
+async def applications() -> dict[str, Any]:
+    scan = await require_scan()
+    return application_report(scan, await state.store.load_profile())
+
+
+@app.get("/api/architecture")
+async def architecture() -> list[dict[str, Any]]:
+    scan = await require_scan()
+    return architecture_insights(scan, await state.store.load_profile())
+
+
+@app.get("/api/profile")
+async def get_profile() -> dict[str, Any]:
+    profile = await state.store.load_profile()
+    scan = await latest_scan()
+    return {
+        "profile": profile.model_dump(mode="json"),
+        "resource_groups": sorted(scan.resource_groups) if scan else [],
+        "candidates": discover(scan, profile) if scan else None,
+    }
+
+
+@app.put("/api/profile")
+async def put_profile(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        profile = Profile.model_validate(payload).touch()
+    except ValidationError as exc:
+        raise HTTPException(422, exc.errors(include_url=False, include_context=False)) from exc
+    names = [app.name.lower() for app in profile.applications]
+    if len(names) != len(set(names)):
+        raise HTTPException(422, "Application names must be unique.")
+    await state.store.save_profile(profile)
+    return {"profile": profile.model_dump(mode="json")}
+
+
+async def _scan(subscriptions: list[str]) -> None:
+    try:
+        result = await run_scan(subscriptions, credential=_credential(), previous=await latest_scan())
+        await state.store.save_scan(result)
+        state.latest = result
+        state.scan_status = {"running": False, "scan_id": result.scan_id, "finished_at": result.completed_at.isoformat(),
+                             "collectors": [s.model_dump(exclude_none=True) for s in result.collectors]}
+    except Exception as exc:
+        logger.exception("scan failed")
+        state.scan_status = {"running": False, "error": str(exc)[:500]}
+
+
+@app.post("/api/scan", status_code=202)
+async def start_scan() -> dict[str, Any]:
+    if state.scan_status.get("running"):
+        return state.scan_status
+    try:
+        subscriptions = subscription_ids_from_env()
+    except ValueError as exc:
+        raise HTTPException(500, str(exc)) from exc
+    if not subscriptions:
+        raise HTTPException(500, "WAF_SUBSCRIPTION_IDS isn't configured.")
+    state.scan_status = {"running": True, "started_at": datetime.now(timezone.utc).isoformat()}
+    state.scan_task = asyncio.create_task(_scan(subscriptions))
+    return state.scan_status
+
+
+@app.get("/api/scan/status")
+async def scan_status() -> dict[str, Any]:
+    return state.scan_status
+
+
+def _remediation_view(record: dict[str, Any]) -> dict[str, Any]:
+    sections = split_sections(record.get("markdown", ""))
+    return {
+        "status": "ready",
+        "finding_id": record.get("finding_id"),
+        "scan_id": record.get("scan_id"),
+        "generated_at": record.get("generated_at"),
+        "tabs": {key: to_html(value) for key, value in sections.items() if value},
+    }
+
+
+async def _generate_remediation(finding_id: str, affected: int, scan_id: str) -> None:
+    try:
+        text, _ = await require_agent().respond(REMEDIATION_PROMPT.format(finding_id=finding_id, affected=affected))
+        if not text:
+            raise AgentError("The agent returned an empty response.")
+        await state.store.save_remediation(finding_id, {
+            "finding_id": finding_id, "scan_id": scan_id, "markdown": text,
+            "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        })
+        state.remediation_errors.pop(finding_id, None)
+    except Exception as exc:
+        logger.exception("remediation failed for %s", finding_id)
+        state.remediation_errors[finding_id] = str(exc)[:500]
+    finally:
+        state.remediation_tasks.pop(finding_id, None)
+
+
+class RemediationRequest(BaseModel):
+    refresh: bool = False
+
+
+@app.post("/api/remediation/{finding_id}")
+async def remediation(finding_id: str, body: RemediationRequest) -> dict[str, Any]:
+    scan = await require_scan()
+    finding = next((f for f in scan.findings if f.id.lower() == finding_id.lower()), None)
+    if finding is None:
+        raise HTTPException(404, "Finding not found in the latest scan.")
+    require_agent()
+    if finding.id in state.remediation_tasks:
+        return {"status": "generating"}
+    if not body.refresh and (record := await state.store.get_remediation(finding.id)):
+        return _remediation_view(record)
+    affected = sum(1 for f in scan.findings if f.source == finding.source and f.rule_id == finding.rule_id)
+    state.remediation_errors.pop(finding.id, None)
+    state.remediation_tasks[finding.id] = asyncio.create_task(_generate_remediation(finding.id, affected, scan.scan_id))
+    return {"status": "generating"}
+
+
+@app.get("/api/remediation/{finding_id}")
+async def remediation_status(finding_id: str) -> dict[str, Any]:
+    if finding_id in state.remediation_tasks:
+        return {"status": "generating"}
+    if error := state.remediation_errors.get(finding_id):
+        return {"status": "error", "error": error}
+    record = await state.store.get_remediation(finding_id)
+    return _remediation_view(record) if record else {"status": "none"}
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=4000)
+    conversation_id: str | None = Field(default=None, max_length=200)
+
+
+@app.post("/api/chat")
+async def chat(body: ChatRequest) -> dict[str, Any]:
+    agent = require_agent()
+    try:
+        conversation = body.conversation_id or await agent.create_conversation()
+        text, conversation = await agent.respond(body.message, conversation)
+    except AgentError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    return {"html": to_html(text), "conversation_id": conversation}
+
+
+@app.get("/")
+async def index() -> FileResponse:
+    return FileResponse(STATIC / "index.html")
+
+
+# ---------- Store API used by the hosted agent (Cosmos DB is private to this app's network) ----------
+
+
+def require_store_principal(request: Request) -> None:
+    """Only the configured principals (the hosted agent and the owner) may use the store API."""
+    if os.environ.get("WAF_REQUIRE_AUTH", "").lower() != "true":
+        return
+    allowed = {p.strip().lower() for p in os.environ.get("WAF_STORE_PRINCIPALS", "").split(",") if p.strip()}
+    if request.headers.get("x-ms-client-principal-id", "").lower() not in allowed:
+        raise HTTPException(403, "This principal can't use the store API.")
+
+
+def _json(body: str) -> Response:
+    return Response(body, media_type="application/json")
+
+
+@app.get("/api/store/latest")
+async def store_latest(request: Request) -> dict[str, Any]:
+    require_store_principal(request)
+    return {"scan_id": await state.store.latest_scan_id()}
+
+
+@app.get("/api/store/scans")
+async def store_list_scans(request: Request, limit: int = 30) -> list[dict[str, Any]]:
+    require_store_principal(request)
+    return await state.store.list_scans(limit=max(1, min(limit, 100)))
+
+
+@app.get("/api/store/scans/{scan_id}")
+async def store_get_scan(request: Request, scan_id: str) -> Response:
+    require_store_principal(request)
+    scan = state.latest if state.latest and state.latest.scan_id == scan_id else await state.store.load_scan(scan_id)
+    if scan is None:
+        raise HTTPException(404, "Scan not found.")
+    return _json(scan.model_dump_json())
+
+
+@app.post("/api/store/scans", status_code=201)
+async def store_save_scan(request: Request) -> dict[str, Any]:
+    require_store_principal(request)
+    try:
+        scan = ScanResult.model_validate_json(await request.body())
+    except ValidationError as exc:
+        raise HTTPException(422, "Invalid scan payload.") from exc
+    await state.store.save_scan(scan)
+    state.latest = scan
+    return {"scan_id": scan.scan_id}
+
+
+@app.get("/api/store/profile")
+async def store_get_profile(request: Request) -> Response:
+    require_store_principal(request)
+    profile = await state.store.read_profile()
+    if profile is None:
+        raise HTTPException(404, "No profile saved yet.")
+    return _json(profile.model_dump_json())
+
+
+@app.put("/api/store/profile")
+async def store_put_profile(request: Request) -> dict[str, Any]:
+    require_store_principal(request)
+    try:
+        profile = Profile.model_validate_json(await request.body())
+    except ValidationError as exc:
+        raise HTTPException(422, "Invalid profile payload.") from exc
+    await state.store.save_profile(profile)
+    return {"saved": True}
+
+
+@app.get("/api/store/remediation/{finding_id}")
+async def store_get_remediation(request: Request, finding_id: str) -> dict[str, Any]:
+    require_store_principal(request)
+    record = await state.store.get_remediation(finding_id)
+    if record is None:
+        raise HTTPException(404, "No remediation saved for this finding.")
+    return record
+
+
+@app.put("/api/store/remediation/{finding_id}")
+async def store_put_remediation(request: Request, finding_id: str, record: dict[str, Any]) -> dict[str, Any]:
+    require_store_principal(request)
+    await state.store.save_remediation(finding_id, record)
+    return {"saved": True}
+
+
+app.mount("/static", StaticFiles(directory=STATIC), name="static")

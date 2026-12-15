@@ -1,0 +1,19 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "environmentName": { "value": "${AZURE_ENV_NAME}" },
+    "location": { "value": "${AZURE_LOCATION}" },
+    "resourceGroupName": { "value": "${AZURE_RESOURCE_GROUP}" },
+    "subscriptionIdsToScan": { "value": "${WAF_SUBSCRIPTION_IDS}" },
+    "logAnalyticsWorkspaceId": { "value": "${AZURE_LOG_ANALYTICS_WORKSPACE_RESOURCE_ID}" },
+    "aiAccountName": { "value": "${AZURE_AI_ACCOUNT_NAME}" },
+    "aiProjectName": { "value": "${AZURE_AI_PROJECT_NAME}" },
+    "agentEndpoint": { "value": "${AGENT_WELL_ARCHITECTED_AGENT_RESPONSES_ENDPOINT=}" },
+    "agentPrincipalId": { "value": "${AGENT_WELL_ARCHITECTED_AGENT_INSTANCE_IDENTITY_PRINCIPAL_ID=}" },
+    "agentClientId": { "value": "${AGENT_WELL_ARCHITECTED_AGENT_INSTANCE_IDENTITY_CLIENT_ID=}" },
+    "authClientId": { "value": "${WAF_AUTH_CLIENT_ID=}" },
+    "allowedPrincipalId": { "value": "${WAF_ALLOWED_PRINCIPAL_ID=}" },
+    "dashboardImage": { "value": "${SERVICE_DASHBOARD_IMAGE_NAME=}" }
+  }
+}

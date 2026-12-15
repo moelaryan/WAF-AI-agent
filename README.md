@@ -2,10 +2,26 @@
 
 An AI agent that reviews your Azure environment against the five pillars of the [Azure Well-Architected Framework](https://learn.microsoft.com/azure/well-architected/) — **Reliability, Security, Cost Optimization, Operational Excellence, and Performance Efficiency** — and delivers prioritized, goal-aligned recommendations with ready-to-use remediation (portal steps, Azure CLI, and Bicep).
 
-It runs as a [hosted agent on Microsoft Foundry Agent Service](https://learn.microsoft.com/azure/foundry/agents/concepts/hosted-agents), built with [Microsoft Agent Framework](https://github.com/microsoft/agent-framework).
+It runs as a [hosted agent on Microsoft Foundry Agent Service](https://learn.microsoft.com/azure/foundry/agents/concepts/hosted-agents), built with [Microsoft Agent Framework](https://github.com/microsoft/agent-framework), with a web dashboard on Azure Container Apps.
 
-> **Status:** Milestone 3 (agent reasoning). The agent scans configured subscriptions, ranks findings against your business goals at resource, application, and architecture level, surfaces cross-pillar trade-offs, and writes portal, Azure CLI, and Bicep remediation grounded in live configuration and Microsoft Learn.
+> **Status:** Milestone 4 (dashboard). Scans, goals, and remediation live in a private Cosmos DB store shared by the agent, the dashboard, and a daily scheduled scan. The dashboard shows ranked recommendations at resource, application, and architecture level, lets you edit goals, generates remediation in portal / CLI / Bicep tabs, and includes a chat with the agent.
 
+## Architecture
+
+```text
+ Browser ──Entra sign-in──► Dashboard (Container Apps, in VNet) ──private endpoint──► Cosmos DB (no public access)
+                              │   ▲         │                                          ▲
+              chat, remediation│   │ store API (Entra token)                          │
+                              ▼   │         └── scans with its own read-only identity  │
+                 Hosted agent (Foundry) ── scans with its own read-only identity       │
+                                                                                       │
+                 Scheduled scan job (Container Apps, daily) ───────────────────────────┘
+```
+
+- **Cosmos DB** holds scans, the goal profile, and generated remediation. Public network access is disabled; only the dashboard's virtual network reaches it, through a private endpoint.
+- **Dashboard** (FastAPI, `src/dashboard`) runs scans, serves the UI, and exposes a store API (`/api/store/...`). Container Apps sign-in (Microsoft Entra ID, no client secret) admits only the owner and the hosted agent's identity.
+- **Hosted agent** reads and writes the store through the dashboard's API with its Entra identity (`WAF_STORE_URL`, `WAF_STORE_SCOPE`), so it sees the same scans and goals as the dashboard.
+- **Scheduled scan job** runs `python -m waf.cli scan` daily at 06:00 UTC with the dashboard identity, so recommendations stay current.
 ## How it works
 
 Deterministic collectors gather the evidence; the model only ranks, explains, and proposes remediation.
@@ -22,7 +38,7 @@ Findings get stable IDs (`F-xxxxxxxxxxxx`). The scanner removes duplicates acros
 
 ### Goal-aligned prioritization
 
-The **goal profile** sets a priority (High, Medium, Low, or Off) and an optional objective for each pillar, a cost-reduction target, and **applications** defined by resource groups or tags with a criticality (Mission-critical, Business-critical, Standard, Non-production). The agent edits it in conversation (`set_pillar_goal`, `set_cost_reduction_target`, `define_application`), and `discover_applications` suggests candidates from tags and resource groups. A `profile.json` deployed next to `main.py` seeds new sessions; copy [profile.example.json](src/well-architected-agent/profile.example.json) to start. It's git-ignored because it names your resource groups.
+The **goal profile** sets a priority (High, Medium, Low, or Off) and an optional objective for each pillar, a cost-reduction target, and **applications** defined by resource groups or tags with a criticality (Mission-critical, Business-critical, Standard, Non-production). The agent edits it in conversation (`set_pillar_goal`, `set_cost_reduction_target`, `define_application`), and `discover_applications` suggests candidates from tags and resource groups. You can also edit it on the dashboard's **Goals & apps** page. A `profile.json` deployed next to `main.py` seeds the shared store when it has no profile yet; copy [profile.example.json](src/well-architected-agent/profile.example.json) to start. It's git-ignored because it names your resource groups.
 
 Recommendations come in three levels, like the AWS Well-Architected Agent:
 
@@ -45,7 +61,7 @@ Other tools: `run_environment_scan`, `get_scan_summary`, `list_findings`, `get_f
 1. ✅ **Skeleton** — `azd` provisions a Foundry project, model, and hosted agent.
 2. ✅ **Collectors** — Advisor, Defender for Cloud, APRL, custom rules, and Cost Management findings normalized to the five pillars.
 3. ✅ **Agent reasoning** — goal profiles, goal-based prioritization, application-level grouping, cross-pillar trade-offs, CLI and Bicep remediation.
-4. **Dashboard** — profile setup, ranked findings, recommendation detail, remediation tabs (with Cosmos DB storage).
+4. ✅ **Dashboard** — profile setup, ranked findings, recommendation detail, remediation tabs, chat, private Cosmos DB store, daily scans.
 5. **IaC review** — upload Bicep for pre-deployment review.
 6. **Demo readiness** — evaluations and tracing.
 
@@ -58,6 +74,8 @@ Other tools: `run_environment_scan`, `get_scan_summary`, `list_findings`, `get_f
 
 ## Getting started
 
+The project uses [layered provisioning](https://learn.microsoft.com/azure/developer/azure-developer-cli/layered-provisioning): the `foundry` layer creates the Foundry account, project, model, and monitoring; the `dashboard` layer (`infra/dashboard`) adds the virtual network, Cosmos DB with a private endpoint, the Container Apps environment, dashboard, scan job, registry, and role assignments. The `preprovision` hook creates the Entra app registration for dashboard sign-in (you need permission to register applications); `postprovision` sets its redirect URI.
+
 ```bash
 azd auth login
 azd env new well-architected-agent-dev
@@ -65,13 +83,17 @@ azd env set AZURE_SUBSCRIPTION_ID <subscription-id>
 azd env set AZURE_LOCATION eastus2
 azd env set AZURE_AI_PROJECT_NAME waf-agent-project
 azd env set WAF_SUBSCRIPTION_IDS <subscription-id-to-scan>[,<another>]
-azd provision
-azd deploy
+azd provision            # both layers
+azd deploy               # the hosted agent and the dashboard (image built remotely in the registry)
+azd provision dashboard  # first time only: picks up the agent's endpoint and identity created by deploy
+azd deploy well-architected-agent  # first time only: picks up the dashboard URL for the store API
 ```
+
+The dashboard identity gets Reader, Security Reader, and Cost Management Reader on each subscription in `WAF_SUBSCRIPTION_IDS` automatically. Open `WAF_DASHBOARD_URL` (from `azd env get-values`) and sign in.
 
 ### Grant the agent read access to the scanned subscriptions
 
-Each hosted agent has its own Microsoft Entra identity. Find it, then grant read-only roles on every subscription in `WAF_SUBSCRIPTION_IDS`:
+The hosted agent can also scan (`run_environment_scan`) with its own Microsoft Entra identity. Grant it read-only roles on every subscription in `WAF_SUBSCRIPTION_IDS`:
 
 ```bash
 azd ai agent show --output json   # instance_identity.principal_id
@@ -84,17 +106,18 @@ done
 Then try it:
 
 ```bash
-azd ai agent invoke "Scan my environment and give me the top 5 issues to fix first."
+azd ai agent invoke "What should I fix first for my goals?"
 ```
 
 ### Run a scan without the agent
 
-The scanner also runs as a CLI using your own Azure CLI sign-in. Output goes to the git-ignored `scans/` folder.
+The scanner also runs as a CLI with your own Azure CLI sign-in. `--data-dir` writes to local files (the shared Cosmos DB store isn't reachable from outside its network):
 
 ```bash
 cd src/well-architected-agent
-python -m waf.cli scan --subscription <subscription-id> --data-dir ../../scans
-python -m waf.cli summary --data-dir ../../scans
+python -m waf.cli --data-dir ../../scans scan --subscription <subscription-id>
+python -m waf.cli --data-dir ../../scans summary
+python -m waf.cli --data-dir ../../scans profile push profile.json
 ```
 
 ### Run the agent locally
@@ -109,17 +132,30 @@ azd ai agent run --no-client
 azd ai agent invoke --local "Summarize my latest scan by pillar."
 ```
 
-Copy `src/well-architected-agent/.env.example` to `.env` and fill in `FOUNDRY_PROJECT_ENDPOINT`, `AZURE_AI_MODEL_DEPLOYMENT_NAME`, and `WAF_SUBSCRIPTION_IDS` (values from `azd env get-values`).
+Copy `src/well-architected-agent/.env.example` to `.env` and fill in `FOUNDRY_PROJECT_ENDPOINT`, `AZURE_AI_MODEL_DEPLOYMENT_NAME`, and `WAF_SUBSCRIPTION_IDS` (values from `azd env get-values`). By default a local run uses local files under `~/.waf`. To use the shared store, also set `WAF_STORE_URL` (the dashboard URL) and `WAF_STORE_SCOPE` (`api://<WAF_AUTH_CLIENT_ID>/.default`); Azure CLI is pre-authorized for that API and the dashboard admits the owner.
 
 > **Corporate networks that block PyPI:** run `uv sync` once with `UV_DEFAULT_INDEX` set to your package proxy to populate `.venv`, then start `azd ai agent run` *without* `UV_DEFAULT_INDEX`. Don't commit a `uv.lock` regenerated against a private index; the Foundry remote build needs public PyPI URLs.
+
+### Run the dashboard locally
+
+```bash
+cd src/dashboard
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+$env:PYTHONPATH = "../well-architected-agent"           # the shared waf package
+$env:WAF_DATA_DIR = "../../scans"                       # local files
+$env:WAF_SUBSCRIPTION_IDS = "<subscription-id>"
+$env:WAF_AGENT_ENDPOINT = "<AGENT_WELL_ARCHITECTED_AGENT_RESPONSES_ENDPOINT>"  # optional: chat and remediation
+uvicorn app:app --port 8010
+```
 
 ### Tests
 
 ```bash
-cd src/well-architected-agent
-python -m unittest discover -s tests -t .
+cd src/well-architected-agent && python -m unittest discover -s tests -t .
+cd src/dashboard && python -m unittest discover -s tests -t .
 ```
-
 ### Refresh the APRL rules
 
 ```bash
@@ -134,6 +170,8 @@ This rewrites `src/well-architected-agent/waf/rules/aprl_rules.json` and its lic
 ```bash
 azd down
 ```
+
+Also delete the `waf-dashboard-<environment>` app registration in Microsoft Entra ID.
 
 ## Third-party content
 

@@ -1,7 +1,20 @@
 # yaml-language-server: $schema=https://raw.githubusercontent.com/Azure/azure-dev/main/schemas/v1.0/azure.yaml.json
 
 infra:
-    provider: microsoft.foundry
+    layers:
+        - name: foundry
+          path: ./infra/foundry
+          provider: microsoft.foundry
+        - name: dashboard
+          path: ./infra/dashboard
+          provider: bicep
+hooks:
+    preprovision:
+        shell: pwsh
+        run: ./scripts/setup-dashboard-auth.ps1
+    postprovision:
+        shell: pwsh
+        run: ./scripts/configure-dashboard-auth.ps1
 name: well-architected-agent
 requiredVersions:
     azd: '>=1.27.1'
@@ -26,6 +39,8 @@ services:
         env:
             AZURE_AI_MODEL_DEPLOYMENT_NAME: ${AZURE_AI_MODEL_DEPLOYMENT_NAME}
             WAF_SUBSCRIPTION_IDS: ${WAF_SUBSCRIPTION_IDS}
+            WAF_STORE_URL: ${WAF_DASHBOARD_URL=}
+            WAF_STORE_SCOPE: api://${WAF_AUTH_CLIENT_ID=}/.default
             PYTHONNOUSERSITE: "1"
         host: azure.ai.agent
         kind: hosted
@@ -53,3 +68,15 @@ services:
                 capacity: 100
                 name: GlobalStandard
         host: azure.ai.project
+    dashboard:
+        project: src/dashboard
+        language: python
+        host: containerapp
+        docker:
+            path: Dockerfile
+            context: ..
+            remoteBuild: true
+        hooks:
+            postdeploy:
+                shell: pwsh
+                run: ../../scripts/update-scan-job.ps1

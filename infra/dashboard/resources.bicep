@@ -1,0 +1,345 @@
+// Resource-group resources for the dashboard layer.
+//
+// Data services in this subscription must stay private, so Cosmos DB is reachable only through a private
+// endpoint in the dashboard's virtual network. The dashboard owns the data; the hosted agent reads and
+// writes it through the dashboard's API with its Entra identity.
+param environmentName string
+param location string
+param subscriptionIdsToScan string
+param logAnalyticsWorkspaceId string
+param aiAccountName string
+param aiProjectName string
+param agentEndpoint string
+param agentPrincipalId string
+param agentClientId string
+param authClientId string
+param allowedPrincipalId string
+param scanSchedule string
+@description('Image deployed by azd (SERVICE_DASHBOARD_IMAGE_NAME); keeps re-provisioning from resetting the app.')
+param dashboardImage string = ''
+param vnetAddressPrefix string = '10.40.0.0/16'
+param appsSubnetPrefix string = '10.40.0.0/23'
+param privateEndpointSubnetPrefix string = '10.40.2.0/27'
+
+var token = uniqueString(subscription().id, resourceGroup().id, environmentName)
+var tags = { 'azd-env-name': environmentName }
+var cosmosDataContributor = '00000000-0000-0000-0000-000000000002'
+var acrPull = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
+var foundryAgentConsumer = 'eed3b665-ab3a-47b6-8f48-c9382fb1dad6'
+var placeholderImage = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
+var image = empty(dashboardImage) ? placeholderImage : dashboardImage
+var azureCliAppId = '04b07795-8ddb-461a-bbee-02f9e1bf7b46'
+// Principals allowed through dashboard sign-in: the owner (browser) and the hosted agent (API calls).
+var allowedPrincipals = filter([ allowedPrincipalId, agentPrincipalId ], id => !empty(id))
+
+resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
+  name: 'id-waf-dashboard-${token}'
+  location: location
+  tags: tags
+}
+
+// ---------- Network ----------
+
+resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
+  name: 'vnet-waf-${token}'
+  location: location
+  tags: tags
+  properties: {
+    addressSpace: { addressPrefixes: [ vnetAddressPrefix ] }
+    subnets: [
+      {
+        name: 'snet-apps'
+        properties: {
+          addressPrefix: appsSubnetPrefix
+          delegations: [ { name: 'containerapps', properties: { serviceName: 'Microsoft.App/environments' } } ]
+        }
+      }
+      {
+        name: 'snet-private-endpoints'
+        properties: {
+          addressPrefix: privateEndpointSubnetPrefix
+          privateEndpointNetworkPolicies: 'Disabled'
+        }
+      }
+    ]
+  }
+}
+
+resource cosmosDns 'Microsoft.Network/privateDnsZones@2024-06-01' = {
+  name: 'privatelink.documents.azure.com'
+  location: 'global'
+  tags: tags
+}
+
+resource cosmosDnsLink 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2024-06-01' = {
+  parent: cosmosDns
+  name: 'link-${vnet.name}'
+  location: 'global'
+  properties: {
+    registrationEnabled: false
+    virtualNetwork: { id: vnet.id }
+  }
+}
+
+// ---------- Container registry (images are built remotely with ACR Tasks) ----------
+
+resource registry 'Microsoft.ContainerRegistry/registries@2023-07-01' = {
+  name: 'crwaf${token}'
+  location: location
+  tags: tags
+  sku: { name: 'Basic' }
+  properties: {
+    adminUserEnabled: false
+  }
+}
+
+resource registryPull 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(registry.id, identity.id, acrPull)
+  scope: registry
+  properties: {
+    principalId: identity.properties.principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', acrPull)
+  }
+}
+
+// ---------- Cosmos DB: private store for scans, the goal profile, and remediation ----------
+
+resource cosmos 'Microsoft.DocumentDB/databaseAccounts@2024-11-15' = {
+  name: 'cosmos-waf-${token}'
+  location: location
+  tags: tags
+  kind: 'GlobalDocumentDB'
+  properties: {
+    databaseAccountOfferType: 'Standard'
+    capabilities: [ { name: 'EnableServerless' } ]
+    consistencyPolicy: { defaultConsistencyLevel: 'Session' }
+    locations: [ { locationName: location, failoverPriority: 0, isZoneRedundant: false } ]
+    disableLocalAuth: true
+    disableKeyBasedMetadataWriteAccess: true
+    minimalTlsVersion: 'Tls12'
+    publicNetworkAccess: 'Disabled'
+  }
+}
+
+resource database 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases@2024-11-15' = {
+  parent: cosmos
+  name: 'waf'
+  properties: { resource: { id: 'waf' } }
+}
+
+resource container 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers@2024-11-15' = {
+  parent: database
+  name: 'waf'
+  properties: {
+    resource: {
+      id: 'waf'
+      partitionKey: { paths: [ '/pk' ], kind: 'Hash', version: 2 }
+      defaultTtl: -1 // TTL on, set per item: scans expire after 30 days, scan history after 180.
+    }
+  }
+}
+
+resource cosmosAccess 'Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignments@2024-11-15' = {
+  parent: cosmos
+  name: guid(cosmos.id, identity.id, cosmosDataContributor)
+  properties: {
+    principalId: identity.properties.principalId
+    roleDefinitionId: '${cosmos.id}/sqlRoleDefinitions/${cosmosDataContributor}'
+    scope: cosmos.id
+  }
+}
+
+resource cosmosEndpoint 'Microsoft.Network/privateEndpoints@2024-05-01' = {
+  name: 'pe-${cosmos.name}'
+  location: location
+  tags: tags
+  properties: {
+    subnet: { id: '${vnet.id}/subnets/snet-private-endpoints' }
+    privateLinkServiceConnections: [
+      { name: 'cosmos', properties: { privateLinkServiceId: cosmos.id, groupIds: [ 'Sql' ] } }
+    ]
+  }
+}
+
+resource cosmosEndpointDns 'Microsoft.Network/privateEndpoints/privateDnsZoneGroups@2024-05-01' = {
+  parent: cosmosEndpoint
+  name: 'default'
+  properties: {
+    privateDnsZoneConfigs: [ { name: 'cosmos', properties: { privateDnsZoneId: cosmosDns.id } } ]
+  }
+}
+
+// ---------- Foundry: let the dashboard call the hosted agent ----------
+
+resource aiAccount 'Microsoft.CognitiveServices/accounts@2025-06-01' existing = {
+  name: aiAccountName
+}
+
+resource aiProject 'Microsoft.CognitiveServices/accounts/projects@2025-06-01' existing = {
+  parent: aiAccount
+  name: aiProjectName
+}
+
+resource agentAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(aiProject.id, identity.id, foundryAgentConsumer)
+  scope: aiProject
+  properties: {
+    principalId: identity.properties.principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', foundryAgentConsumer)
+  }
+}
+
+// ---------- Container Apps environment (in the VNet), dashboard, and scheduled scan job ----------
+
+resource workspace 'Microsoft.OperationalInsights/workspaces@2023-09-01' existing = {
+  name: last(split(logAnalyticsWorkspaceId, '/'))
+}
+
+resource environment 'Microsoft.App/managedEnvironments@2024-03-01' = {
+  name: 'cae-waf-${token}'
+  location: location
+  tags: tags
+  properties: {
+    vnetConfiguration: {
+      infrastructureSubnetId: '${vnet.id}/subnets/snet-apps'
+      internal: false
+    }
+    workloadProfiles: [ { name: 'Consumption', workloadProfileType: 'Consumption' } ]
+    appLogsConfiguration: {
+      destination: 'log-analytics'
+      logAnalyticsConfiguration: {
+        customerId: workspace.properties.customerId
+        sharedKey: workspace.listKeys().primarySharedKey
+      }
+    }
+  }
+}
+
+var sharedEnv = [
+  { name: 'AZURE_CLIENT_ID', value: identity.properties.clientId }
+  { name: 'WAF_COSMOS_ENDPOINT', value: cosmos.properties.documentEndpoint }
+  { name: 'WAF_COSMOS_DATABASE', value: 'waf' }
+  { name: 'WAF_COSMOS_CONTAINER', value: 'waf' }
+  { name: 'WAF_SUBSCRIPTION_IDS', value: subscriptionIdsToScan }
+]
+
+resource dashboard 'Microsoft.App/containerApps@2024-03-01' = {
+  name: 'ca-waf-dashboard-${token}'
+  location: location
+  tags: union(tags, { 'azd-service-name': 'dashboard' })
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: { '${identity.id}': {} }
+  }
+  dependsOn: [ registryPull, cosmosEndpointDns, cosmosDnsLink ]
+  properties: {
+    managedEnvironmentId: environment.id
+    workloadProfileName: 'Consumption'
+    configuration: {
+      ingress: {
+        external: true
+        targetPort: 8000
+        transport: 'auto'
+        allowInsecure: false
+      }
+      registries: [ { server: registry.properties.loginServer, identity: identity.id } ]
+    }
+    template: {
+      containers: [
+        {
+          name: 'dashboard'
+          image: image
+          resources: { cpu: json('0.5'), memory: '1Gi' }
+          env: concat(sharedEnv, [
+            { name: 'WAF_AGENT_ENDPOINT', value: agentEndpoint }
+            // Defense in depth: the app rejects requests that didn't pass Container Apps sign-in.
+            { name: 'WAF_REQUIRE_AUTH', value: 'true' }
+            // Only these principals may use the store API that the hosted agent calls.
+            { name: 'WAF_STORE_PRINCIPALS', value: join(allowedPrincipals, ',') }
+          ])
+          probes: [
+            { type: 'Liveness', httpGet: { path: '/healthz', port: 8000 }, periodSeconds: 30 }
+          ]
+        }
+      ]
+      // The agent stores data through this app, so keep one replica warm. One replica also keeps
+      // in-memory scan and remediation job status consistent.
+      scale: { minReplicas: 1, maxReplicas: 1 }
+    }
+  }
+}
+
+resource auth 'Microsoft.App/containerApps/authConfigs@2024-03-01' = if (!empty(authClientId)) {
+  parent: dashboard
+  name: 'current'
+  properties: {
+    platform: { enabled: true }
+    globalValidation: {
+      unauthenticatedClientAction: 'RedirectToLoginPage'
+      redirectToProvider: 'azureactivedirectory'
+      excludedPaths: [ '/healthz' ]
+    }
+    identityProviders: {
+      azureActiveDirectory: {
+        enabled: true
+        registration: {
+          clientId: authClientId
+          openIdIssuer: '${az.environment().authentication.loginEndpoint}${tenant().tenantId}/v2.0'
+        }
+        validation: {
+          // Browser sign-in (ID token) and API calls (v2 access token for api://<client-id>) both use the client ID as audience.
+          allowedAudiences: [ authClientId, 'api://${authClientId}' ]
+          defaultAuthorizationPolicy: {
+            // Client apps whose access tokens are accepted: the dashboard itself, Azure CLI (local
+            // development), and the hosted agent's identity. Principals further limit who may call.
+            allowedApplications: filter([ authClientId, azureCliAppId, agentClientId ], id => !empty(id))
+            allowedPrincipals: { identities: allowedPrincipals }
+          }
+        }
+      }
+    }
+  }
+}
+
+resource scanJob 'Microsoft.App/jobs@2024-03-01' = {
+  name: 'caj-waf-scan-${token}'
+  location: location
+  tags: tags
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: { '${identity.id}': {} }
+  }
+  dependsOn: [ registryPull, cosmosEndpointDns, cosmosDnsLink ]
+  properties: {
+    environmentId: environment.id
+    workloadProfileName: 'Consumption'
+    configuration: {
+      triggerType: 'Schedule'
+      scheduleTriggerConfig: { cronExpression: scanSchedule, parallelism: 1, replicaCompletionCount: 1 }
+      replicaTimeout: 1800
+      replicaRetryLimit: 1
+      registries: [ { server: registry.properties.loginServer, identity: identity.id } ]
+    }
+    template: {
+      containers: [
+        {
+          name: 'scan'
+          // Same image as the dashboard; scripts/update-scan-job.ps1 also updates it after each deploy.
+          image: image
+          command: [ 'python', '-m', 'waf.cli', 'scan' ]
+          resources: { cpu: json('0.5'), memory: '1Gi' }
+          env: sharedEnv
+        }
+      ]
+    }
+  }
+}
+
+output identityPrincipalId string = identity.properties.principalId
+output registryLoginServer string = registry.properties.loginServer
+output cosmosEndpoint string = cosmos.properties.documentEndpoint
+output dashboardUrl string = 'https://${dashboard.properties.configuration.ingress.fqdn}'
+output dashboardName string = dashboard.name
+output scanJobName string = scanJob.name

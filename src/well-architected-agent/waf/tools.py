@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
 
@@ -18,7 +19,7 @@ from .prioritize import application_report, architecture_insights, rank_recommen
 from .profile import Application, Criticality, Priority, Profile
 from .remediation import remediation_context
 from .scanner import run_scan
-from .store import load_latest, load_profile, save_profile, save_scan
+from .store import Store, create_store
 from .summary import build_summary, compact, filter_findings, group_findings
 from .themes import theme_for
 
@@ -30,7 +31,7 @@ MAX_LIMIT = 50
 
 _scan_lock = asyncio.Lock()
 _latest: ScanResult | None = None
-_profile: Profile | None = None
+_store: Store | None = None
 _credential: Any = None
 
 
@@ -38,25 +39,41 @@ def _dump(payload: Any) -> str:
     return json.dumps(payload, separators=(",", ":"), default=str, ensure_ascii=False)
 
 
-def _latest_scan() -> ScanResult | None:
+def _credential_instance() -> Any:
+    global _credential
+    if _credential is None:
+        from azure.identity import DefaultAzureCredential
+
+        _credential = DefaultAzureCredential()
+    return _credential
+
+
+def _store_instance() -> Store:
+    global _store
+    if _store is None:
+        remote = os.environ.get("WAF_STORE_URL") or os.environ.get("WAF_COSMOS_ENDPOINT")
+        _store = create_store(_credential_instance() if remote else None)
+    return _store
+
+
+async def _latest_scan() -> ScanResult | None:
+    """The newest scan in the shared store; cached until another process saves a newer one."""
     global _latest
-    if _latest is None:
-        _latest = load_latest()
+    store = _store_instance()
+    scan_id = await store.latest_scan_id()
+    if scan_id is None:
+        return None
+    if _latest is None or _latest.scan_id != scan_id:
+        _latest = await store.load_scan(scan_id)
     return _latest
 
 
-def _current_profile() -> Profile:
-    global _profile
-    if _profile is None:
-        _profile = load_profile()
-    return _profile
+async def _current_profile() -> Profile:
+    return await _store_instance().load_profile()
 
 
-def _save(profile: Profile) -> None:
-    global _profile
-    _profile = profile.touch()
-    save_profile(_profile)
-
+async def _save(profile: Profile) -> None:
+    await _store_instance().save_profile(profile.touch())
 
 def _no_scan() -> str:
     return _dump({"error": "No scan results yet. Call run_environment_scan first."})
@@ -70,15 +87,6 @@ def _age(scan: ScanResult) -> str:
 def _page(items: list[Any], limit: int, offset: int) -> dict[str, Any]:
     limit, offset = max(1, min(limit, MAX_LIMIT)), max(0, offset)
     return {"total_matching": len(items), "offset": offset, "items": items[offset : offset + limit]}
-
-
-def _credential_instance() -> Any:
-    global _credential
-    if _credential is None:
-        from azure.identity import DefaultAzureCredential
-
-        _credential = DefaultAzureCredential()
-    return _credential
 
 
 # Scans and findings -------------------------------------------------------------------------------
@@ -100,25 +108,25 @@ async def run_environment_scan() -> str:
     if not subscriptions:
         return _dump({"error": "No subscriptions are configured. Set WAF_SUBSCRIPTION_IDS for the agent."})
     async with _scan_lock:
-        result = await run_scan(subscriptions, credential=_credential_instance(), previous=_latest_scan())
-        save_scan(result)
+        result = await run_scan(subscriptions, credential=_credential_instance(), previous=await _latest_scan())
+        await _store_instance().save_scan(result)
         _latest = result
-    return _dump(build_summary(result, profile=_current_profile()))
+    return _dump(build_summary(result, profile=await _current_profile()))
 
 
 @tool(approval_mode="never_require")
-def get_scan_summary() -> str:
+async def get_scan_summary() -> str:
     """Return the most recent scan's overview without rescanning: findings by pillar and severity, top
     recommendations ranked against the goal profile, estimated savings, spend, cost-target progress,
     and collector status."""
-    scan = _latest_scan()
+    scan = await _latest_scan()
     if scan is None:
         return _no_scan()
-    return _dump({**build_summary(scan, profile=_current_profile()), "scan_age": _age(scan)})
+    return _dump({**build_summary(scan, profile=await _current_profile()), "scan_age": _age(scan)})
 
 
 @tool(approval_mode="never_require")
-def list_findings(
+async def list_findings(
     pillar: Annotated[PillarName | None, Field(description="Filter by Well-Architected pillar.")] = None,
     severity: Annotated[SeverityName | None, Field(description="Filter by severity.")] = None,
     resource_group: Annotated[str | None, Field(description="Exact resource group name.")] = None,
@@ -132,7 +140,7 @@ def list_findings(
 ) -> str:
     """List individual resource-level findings from the most recent scan with optional filters,
     ordered by severity and savings. For goal-ranked recommendations use get_prioritized_recommendations."""
-    scan = _latest_scan()
+    scan = await _latest_scan()
     if scan is None:
         return _no_scan()
     matches = filter_findings(
@@ -140,7 +148,7 @@ def list_findings(
         resource_type=resource_type, source=source, search=search,
     )
     if application:
-        profile = _current_profile()
+        profile = await _current_profile()
         app = profile.application(application)
         if app is None:
             return _dump({"error": f"No application named {application!r}.", "defined": [a.name for a in profile.applications]})
@@ -151,12 +159,12 @@ def list_findings(
 
 
 @tool(approval_mode="never_require")
-def get_finding_details(
+async def get_finding_details(
     finding_id: Annotated[str, Field(description="Finding ID from a previous tool result, e.g. 'F-1a2b3c4d5e6f'.")],
 ) -> str:
     """Return the full evidence for one finding: description, recommendation, resource details, cost,
     savings, source rule, architecture theme, and learn-more link."""
-    scan = _latest_scan()
+    scan = await _latest_scan()
     if scan is None:
         return _no_scan()
     finding = next((f for f in scan.findings if f.id.lower() == finding_id.strip().lower()), None)
@@ -171,10 +179,10 @@ def get_finding_details(
 
 
 @tool(approval_mode="never_require")
-def get_cost_summary() -> str:
+async def get_cost_summary() -> str:
     """Return actual spend for the last 30 days from the most recent scan, by service, resource group,
     and top resources."""
-    scan = _latest_scan()
+    scan = await _latest_scan()
     if scan is None:
         return _no_scan()
     if scan.cost is None:
@@ -187,54 +195,54 @@ def get_cost_summary() -> str:
 
 
 @tool(approval_mode="never_require")
-def get_profile() -> str:
+async def get_profile() -> str:
     """Return the goal profile: priority and objective for each pillar, the cost-reduction target, and
     defined applications with their criticality and scope."""
-    return _dump(_current_profile().describe())
+    return _dump((await _current_profile()).describe())
 
 
 @tool(approval_mode="never_require")
-def set_pillar_goal(
+async def set_pillar_goal(
     pillar: Annotated[PillarName, Field(description="Pillar to update.")],
     priority: Annotated[PriorityName, Field(description="High, Medium, Low, or Off (exclude the pillar from recommendations).")],
     objective: Annotated[str | None, Field(description="The user's business objective in their words, e.g. '99.95% availability for checkout'.")] = None,
 ) -> str:
     """Set the priority and business objective for one Well-Architected pillar. Only call this with values
     the user stated or confirmed."""
-    profile = _current_profile().model_copy(deep=True)
+    profile = (await _current_profile()).model_copy(deep=True)
     goal = profile.goals[Pillar(pillar)]
     goal.priority = Priority(priority)
     if objective is not None:
         goal.objective = objective.strip()[:500]
-    _save(profile)
+    await _save(profile)
     return _dump({"updated": pillar, "profile": profile.describe()})
 
 
 @tool(approval_mode="never_require")
-def set_cost_reduction_target(
+async def set_cost_reduction_target(
     percent: Annotated[float | None, Field(description="Target monthly spend reduction in percent (0-100), or null to clear.")],
 ) -> str:
     """Set the monthly cost-reduction target used to report progress from identified savings."""
-    profile = _current_profile().model_copy(deep=True)
+    profile = (await _current_profile()).model_copy(deep=True)
     if percent is not None and not 0 <= percent <= 100:
         return _dump({"error": "percent must be between 0 and 100."})
     profile.cost_reduction_target_percent = percent
-    _save(profile)
+    await _save(profile)
     return _dump({"cost_reduction_target_percent": percent})
 
 
 @tool(approval_mode="never_require")
-def discover_applications() -> str:
+async def discover_applications() -> str:
     """Suggest application definitions from application-like tags and resource groups in the latest scan,
     with resource counts, findings, and spend. Suggestions only; confirm with the user before defining."""
-    scan = _latest_scan()
+    scan = await _latest_scan()
     if scan is None:
         return _no_scan()
-    return _dump(discover(scan, _current_profile()))
+    return _dump(discover(scan, await _current_profile()))
 
 
 @tool(approval_mode="never_require")
-def define_application(
+async def define_application(
     name: Annotated[str, Field(description="Application name.")],
     resource_groups: Annotated[list[str] | None, Field(description="Resource groups that belong to the application.")] = None,
     tag_key: Annotated[str | None, Field(description="Tag key that identifies the application's resources.")] = None,
@@ -253,11 +261,11 @@ def define_application(
         )
     except ValidationError as exc:
         return _dump({"error": str(exc)[:500]})
-    profile = _current_profile().model_copy(deep=True)
+    profile = (await _current_profile()).model_copy(deep=True)
     profile.applications = [a for a in profile.applications if a.name.lower() != app.name.lower()] + [app]
-    _save(profile)
+    await _save(profile)
     result: dict[str, Any] = {"defined": app.model_dump(mode="json", exclude_defaults=True)}
-    scan = _latest_scan()
+    scan = await _latest_scan()
     if scan is not None:
         unknown = [g for g in app.resource_groups if g.lower() not in scan.resource_groups]
         if unknown:
@@ -266,14 +274,14 @@ def define_application(
 
 
 @tool(approval_mode="never_require")
-def remove_application(name: Annotated[str, Field(description="Application name to remove.")]) -> str:
+async def remove_application(name: Annotated[str, Field(description="Application name to remove.")]) -> str:
     """Remove an application from the goal profile."""
-    profile = _current_profile().model_copy(deep=True)
+    profile = (await _current_profile()).model_copy(deep=True)
     remaining = [a for a in profile.applications if a.name.lower() != name.strip().lower()]
     if len(remaining) == len(profile.applications):
         return _dump({"error": f"No application named {name!r}."})
     profile.applications = remaining
-    _save(profile)
+    await _save(profile)
     return _dump({"removed": name})
 
 
@@ -281,7 +289,7 @@ def remove_application(name: Annotated[str, Field(description="Application name 
 
 
 @tool(approval_mode="never_require")
-def get_prioritized_recommendations(
+async def get_prioritized_recommendations(
     pillar: Annotated[PillarName | None, Field(description="Only this pillar.")] = None,
     application: Annotated[str | None, Field(description="Only findings on this defined application.")] = None,
     theme: Annotated[str | None, Field(description="Only this architecture theme (name or id from get_architecture_insights).")] = None,
@@ -292,10 +300,10 @@ def get_prioritized_recommendations(
     """Recommendations grouped across resources and ranked against the goal profile. Each item has a
     score, impact, effort, quick-win flag, the reasons for its rank, affected applications, savings,
     and cross-pillar trade-offs including conflicts with the user's High-priority goals."""
-    scan = _latest_scan()
+    scan = await _latest_scan()
     if scan is None:
         return _no_scan()
-    profile = _current_profile()
+    profile = await _current_profile()
     if application and profile.application(application) is None:
         return _dump({"error": f"No application named {application!r}.", "defined": [a.name for a in profile.applications]})
     ranked = rank_recommendations(scan, profile, pillar=pillar, application=application, theme=theme, quick_wins_only=quick_wins_only)
@@ -303,27 +311,27 @@ def get_prioritized_recommendations(
 
 
 @tool(approval_mode="never_require")
-def get_application_report(
+async def get_application_report(
     application: Annotated[str | None, Field(description="Application name; omit for all defined applications.")] = None,
 ) -> str:
     """Application-level view: footprint, spend, findings by pillar, savings, goal conflicts, and the
     top recommendations for each defined application."""
-    scan = _latest_scan()
+    scan = await _latest_scan()
     if scan is None:
         return _no_scan()
-    return _dump(application_report(scan, _current_profile(), application))
+    return _dump(application_report(scan, await _current_profile(), application))
 
 
 @tool(approval_mode="never_require")
-def get_architecture_insights(
+async def get_architecture_insights(
     limit: Annotated[int, Field(description="Maximum themes to return (1-14).")] = 8,
 ) -> str:
     """Architecture-level view: findings grouped into cross-cutting themes (for example zone redundancy,
     network exposure, monitoring) with scope, applications, cost, typical effort, trade-offs, and goal conflicts."""
-    scan = _latest_scan()
+    scan = await _latest_scan()
     if scan is None:
         return _no_scan()
-    return _dump(architecture_insights(scan, _current_profile())[: max(1, min(limit, 14))])
+    return _dump(architecture_insights(scan, await _current_profile())[: max(1, min(limit, 14))])
 
 
 @tool(approval_mode="never_require")
@@ -333,7 +341,7 @@ async def get_remediation_context(
     """Evidence for writing remediation: the finding, the resource's live configuration (trimmed), the
     newest stable API version for Bicep, likely read-only properties, every resource with the same issue,
     effort, and trade-offs. Read-only."""
-    scan = _latest_scan()
+    scan = await _latest_scan()
     if scan is None:
         return _no_scan()
     finding = next((f for f in scan.findings if f.id.lower() == finding_id.strip().lower()), None)
