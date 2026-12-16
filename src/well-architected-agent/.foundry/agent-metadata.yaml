@@ -1,0 +1,75 @@
+# Foundry overlay for the Well-Architected agent. Project endpoint, agent name/version, and
+# observability resources come from the azd environment (azd env get-values), not this file.
+defaultEnvironment: well-architected-agent-dev
+environments:
+  well-architected-agent-dev:
+    azd:
+      environmentName: well-architected-agent-dev
+      service: well-architected-agent
+    evaluationSuites:
+      - id: smoke
+        tags:
+          tier: smoke
+          purpose: baseline
+          stage: curated
+        generationSource: manual-fallback
+        # Suite generation (suitegen-Well-Architected-agent-smoke-v5-bb6e423d) failed in data generation,
+        # so this suite uses a curated dataset. Rows grade answer shape and grounding, not live Azure facts.
+        datasetFile: .foundry/datasets/well-architected-smoke-v1.jsonl
+        evaluators:
+          - name: waf_expected_behavior
+            version: "1"
+            threshold: 4
+            definitionFile: .foundry/evaluators/waf_expected_behavior-v1.json
+          - name: task_adherence
+          - name: intent_resolution
+          - name: tool_call_accuracy
+          - name: indirect_attack
+        judgeDeployment: gpt-6.1-sol
+    lastEval:
+      evalId: eval_e4c59dfeef124ab7b99d569864ae5678
+      evalRunId: evalrun_5b058260531444279168757e454daed2
+      runName: well-architected-agent-dev-smoke-v7
+      suiteId: smoke
+      agentVersion: "7"
+      startedAt: "2026-12-16T15:44:16Z"
+    evalHistory:
+      - agentVersion: "6"
+        runName: well-architected-agent-dev-smoke-v6-baseline
+        evalId: eval_e4c59dfeef124ab7b99d569864ae5678
+        evalRunId: evalrun_b3d6fc42cd994f7187d01769a9582979
+        note: Rubric judge hit 401s while a role change propagated; re-judged in the rubric run below.
+      - agentVersion: "6"
+        runName: well-architected-agent-dev-smoke-v6-baseline-rubric
+        evalId: eval_040bdd5f99dc45bea8e0d28d44b192b3
+        evalRunId: evalrun_8c536178c2524471b09317237d13e718
+        summary: {waf_expected_behavior: 29/30, coherence: 30/30, relevance: 29/30}
+      - agentVersion: "6"
+        runName: well-architected-agent-dev-smoke-v6-baseline-traces
+        evalId: eval_635a46727d9945f7b0ef5e0e68dee89b
+        evalRunId: evalrun_b4b6c0eba9394fd2a0732f87aa1e2617
+        summary: {groundedness: 22/30, coherence: 29/30}
+      - agentVersion: "7"
+        runName: well-architected-agent-dev-smoke-v7
+        evalId: eval_e4c59dfeef124ab7b99d569864ae5678
+        evalRunId: evalrun_5b058260531444279168757e454daed2
+        summary: {waf_expected_behavior: 30/30 (avg 4.8), intent_resolution: 21/30, indirect_attack: 29/30, latency_p50_s: 16.6}
+        note: Instruction fix for invented scores and ranking attribution. task_adherence and tool_call_accuracy are false negatives for hosted agent-target runs (no tool context).
+      - agentVersion: "7"
+        runName: well-architected-agent-dev-smoke-v7-traces
+        evalId: eval_635a46727d9945f7b0ef5e0e68dee89b
+        evalRunId: evalrun_061ea0c16dc149f9a7c406542040d335
+        summary: {groundedness: 21/26, coherence: 29/30}
+    comparisons:
+      - id: insight_58780eb7-620f-449f-ae96-4885004ab525_EvaluationComparison
+        baseline: evalrun_b3d6fc42cd994f7187d01769a9582979
+        treatment: evalrun_5b058260531444279168757e454daed2
+        result: No statistically significant change on any evaluator (t-test); keep v7.
+    continuousEval:
+      configId: continuous-eval-Well-Architected-agent
+      evalId: eval_eef9bbcb40fe4927a494f9c9acecefdb
+      intervalHours: 1
+      maxTraces: 20
+      evaluators: [task_adherence, intent_resolution, tool_call_accuracy, indirect_attack, coherence, relevance, groundedness]
+      judgeDeployment: gpt-6.1-sol
+      traceFilter: agent_name  # patched; continuous_eval_create sets agent_id, which matches no spans

@@ -4,7 +4,7 @@ An AI agent that reviews your Azure environment against the five pillars of the 
 
 It runs as a [hosted agent on Microsoft Foundry Agent Service](https://learn.microsoft.com/azure/foundry/agents/concepts/hosted-agents), built with [Microsoft Agent Framework](https://github.com/microsoft/agent-framework), with a web dashboard on Azure Container Apps.
 
-> **Status:** Milestone 5 (IaC review). On top of environment scans, ranked recommendations, goal editing, remediation tabs, chat, and daily scans, you can upload Bicep or ARM templates for a pre-deployment review with PSRule for Azure and an agent architecture review.
+> **Status:** Milestone 6 (demo readiness). Environment scans, ranked recommendations, goal editing, remediation tabs, chat, daily scans, and pre-deployment IaC review, with Foundry tracing, batch and continuous evaluation, and a [demo script](docs/demo-script.md).
 
 ## Architecture
 
@@ -69,6 +69,7 @@ Like the AWS agent's architecture review of uploaded IaC, the **IaC review** pag
 5. **Generate agent review** asks the agent for a summary, the top risks, minimal Bicep changes to your files, and trade-offs and gaps, grounded in the rule results (`get_iac_review`) and your source (`get_iac_source`).
 
 Uploads are limited to 5 MB and to `.bicep`, `.bicepparam`, and `.json` files (`bicepconfig.json` is ignored). File references that leave the upload, private registry modules, and template specs are rejected, and the compiler runs without the app's credentials. Reviews are stored for 30 days. Don't upload files that contain secrets. A sample project with deliberate issues is in [src/dashboard/samples/contoso-web](src/dashboard/samples/contoso-web); use **Try the sample project** on the IaC review page.
+
 ## Roadmap
 
 1. ✅ **Skeleton** — `azd` provisions a Foundry project, model, and hosted agent.
@@ -76,7 +77,7 @@ Uploads are limited to 5 MB and to `.bicep`, `.bicepparam`, and `.json` files (`
 3. ✅ **Agent reasoning** — goal profiles, goal-based prioritization, application-level grouping, cross-pillar trade-offs, CLI and Bicep remediation.
 4. ✅ **Dashboard** — profile setup, ranked findings, recommendation detail, remediation tabs, chat, private Cosmos DB store, daily scans.
 5. ✅ **IaC review** — upload Bicep or ARM templates for a pre-deployment review with PSRule for Azure, ranked for your goals, plus an agent architecture review.
-6. **Demo readiness** — evaluations and tracing.
+6. ✅ **Demo readiness** — Foundry tracing, batch and continuous evaluation, and a [demo script](docs/demo-script.md).
 
 **Future:** a multi-tenant service that customers connect to with a multi-tenant app registration (admin consent, read-only roles, a managed identity as its credential), with data isolated per tenant. Today each tenant deploys its own copy.
 
@@ -178,6 +179,31 @@ cd src/dashboard && python -m unittest discover -s tests -t .
 ```
 
 Set `WAF_IAC_INTEGRATION=1` to also run the IaC review integration tests against the real Bicep CLI and PSRule for Azure (about a minute).
+
+### Evaluation and tracing
+
+The hosted agent sends OpenTelemetry traces to the Foundry project's Application Insights: one `invoke_agent` span per request, with a `chat` span for each model call and an `execute_tool` span for each tool call. Open the agent in the [Foundry portal](https://ai.azure.com) and select **Traces** to follow any answer back to the tools it used.
+
+Quality is measured in Foundry:
+
+- **Batch evaluation** runs the deployed agent on 30 curated questions in [.foundry/datasets/well-architected-smoke-v1.jsonl](src/well-architected-agent/.foundry/datasets/well-architected-smoke-v1.jsonl). They cover ranking, trade-offs, applications, remediation, IaC review, read-only refusals, and prompt injection, and none of them change the goal profile. Each row has an `expected_behavior` rubric. The custom `waf_expected_behavior` evaluator ([definition](src/well-architected-agent/.foundry/evaluators/waf_expected_behavior-v1.json)) grades the shape and grounding of each answer rather than live facts the judge can't verify. Built-in task adherence, intent resolution, tool call accuracy, and indirect attack evaluators run alongside it.
+- **Continuous evaluation** samples up to 20 conversations an hour from Application Insights and scores them with task adherence, intent resolution, tool call accuracy, coherence, relevance, groundedness, and indirect attack.
+
+[.foundry/agent-metadata.yaml](src/well-architected-agent/.foundry/agent-metadata.yaml) records the suite, the last run, and the continuous evaluation configuration. Run a batch evaluation from the Foundry portal or with the Foundry MCP server's `evaluation_agent_batch_eval_create`, then download per-question results:
+
+```bash
+python scripts/download_eval_results.py <eval-id> <run-id>
+```
+
+Results are saved under `.foundry/results/`, which is git-ignored because responses describe the scanned environment.
+
+Things to know when reading the scores:
+
+- For agent-target batch runs of a hosted agent, the built-in task adherence and intent resolution judges see the final answer but not the tool calls, so they flag scan figures as unsupported. Tool call accuracy is skipped for the same reason. Read them as false negatives. Use `waf_expected_behavior`, plus groundedness on traces (where tool outputs are the grounding context).
+- To judge captured responses again without rerunning the agent, upload them with their `query` and `expected_behavior` and use `evaluation_dataset_batch_eval_create`. To score the same conversations from traces, pass their trace IDs to `evaluation_traces_batch_eval_create`. At conversation level, only coherence and groundedness run on traces.
+- The continuous evaluation schedule filters traces by `agent_name`, which matches every version. `continuous_eval_create` sets `agent_id` to the bare agent name, which matches nothing because spans carry `Well-Architected-agent:<version>`. If you recreate the schedule, set `data_source.agent_name` again with a PUT to `{project}/schedules/continuous-eval-Well-Architected-agent?api-version=2025-11-15-preview`.
+
+The dashboard layer grants the evaluation roles from [Set up permissions for evaluation workflows](https://learn.microsoft.com/azure/foundry/observability/how-to/evaluation-permissions): Foundry User on the Foundry account for the dashboard owner (batch evaluation judges run with your token), the project's managed identity, and the account's managed identity (some judges call the model as the account), and Reader plus Privileged Monitoring Data Reader on Application Insights for the project's managed identity (continuous evaluation reads traces, including message content).
 
 ### Refresh the APRL rules
 

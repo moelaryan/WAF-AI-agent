@@ -7,6 +7,7 @@ param environmentName string
 param location string
 param subscriptionIdsToScan string
 param logAnalyticsWorkspaceId string
+param appInsightsResourceId string = ''
 param aiAccountName string
 param aiProjectName string
 param agentEndpoint string
@@ -26,6 +27,9 @@ var tags = { 'azd-env-name': environmentName }
 var cosmosDataContributor = '00000000-0000-0000-0000-000000000002'
 var acrPull = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
 var foundryAgentConsumer = 'eed3b665-ab3a-47b6-8f48-c9382fb1dad6'
+var foundryUser = '53ca6127-db72-4b80-b1b0-d745d6d5456d'
+var reader = 'acdd72a7-3385-48ef-bd42-f606fba81ae7'
+var privilegedMonitoringDataReader = 'dbc9c667-e97f-4491-aee6-90b9cf960190'
 var placeholderImage = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
 var image = empty(dashboardImage) ? placeholderImage : dashboardImage
 var azureCliAppId = '04b07795-8ddb-461a-bbee-02f9e1bf7b46'
@@ -191,6 +195,55 @@ resource agentAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   }
 }
 
+// Evaluation roles, per https://learn.microsoft.com/azure/foundry/observability/how-to/evaluation-permissions.
+// Model inference needs Foundry User at account scope: the project identity runs continuous evaluation,
+// and the owner's identity runs batch evaluations and their LLM judges.
+resource projectModelAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(aiAccount.id, aiProject.id, foundryUser)
+  scope: aiAccount
+  properties: {
+    principalId: aiProject.identity.principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', foundryUser)
+  }
+}
+
+resource ownerModelAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(allowedPrincipalId)) {
+  name: guid(aiAccount.id, allowedPrincipalId, foundryUser)
+  scope: aiAccount
+  properties: {
+    principalId: allowedPrincipalId
+    principalType: 'User'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', foundryUser)
+  }
+}
+
+// Some LLM judges (custom prompt evaluators, task adherence) call the model as the account's identity;
+// without this role they fail with "Principal does not have access to API/Operation".
+resource accountModelAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(aiAccount.id, foundryUser)
+  scope: aiAccount
+  properties: {
+    principalId: aiAccount.identity.principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', foundryUser)
+  }
+}
+
+// Trace evaluation queries Application Insights in resource context; agent message content is in protected tables.
+resource appInsights 'Microsoft.Insights/components@2020-02-02' existing = if (!empty(appInsightsResourceId)) {
+  name: last(split(appInsightsResourceId, '/'))
+}
+
+resource projectTraceAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for roleId in [ reader, privilegedMonitoringDataReader ]: if (!empty(appInsightsResourceId)) {
+  name: guid(appInsightsResourceId, aiProject.id, roleId)
+  scope: appInsights
+  properties: {
+    principalId: aiProject.identity.principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roleId)
+  }
+}]
 // ---------- Container Apps environment (in the VNet), dashboard, and scheduled scan job ----------
 
 resource workspace 'Microsoft.OperationalInsights/workspaces@2023-09-01' existing = {

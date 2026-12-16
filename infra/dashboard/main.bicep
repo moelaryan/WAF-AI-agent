@@ -11,6 +11,8 @@ param resourceGroupName string
 @description('Comma-separated subscription IDs the dashboard and scheduled job scan (read-only).')
 param subscriptionIdsToScan string
 param logAnalyticsWorkspaceId string
+@description('Application Insights component of the Foundry project; continuous evaluation reads agent traces from it.')
+param appInsightsResourceId string = ''
 param aiAccountName string
 param aiProjectName string
 @description('Hosted agent Responses endpoint; empty until the agent is first deployed.')
@@ -48,6 +50,7 @@ module resources 'resources.bicep' = {
     location: location
     subscriptionIdsToScan: join(subscriptionIds, ',')
     logAnalyticsWorkspaceId: logAnalyticsWorkspaceId
+    appInsightsResourceId: appInsightsResourceId
     aiAccountName: aiAccountName
     aiProjectName: aiProjectName
     agentEndpoint: agentEndpoint

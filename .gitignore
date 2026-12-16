@@ -17,3 +17,7 @@ scans/
 
 # Deployed goal profile (environment-specific; see profile.example.json)
 src/well-architected-agent/profile.json
+
+# Foundry eval results contain agent responses about the scanned environment
+.foundry/results/
+**/.foundry/results/

@@ -10,3 +10,4 @@ Dockerfile
 .dockerignore
 .azdignore
 tests/
+.foundry/

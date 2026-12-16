@@ -7,6 +7,7 @@
     "resourceGroupName": { "value": "${AZURE_RESOURCE_GROUP}" },
     "subscriptionIdsToScan": { "value": "${WAF_SUBSCRIPTION_IDS}" },
     "logAnalyticsWorkspaceId": { "value": "${AZURE_LOG_ANALYTICS_WORKSPACE_RESOURCE_ID}" },
+    "appInsightsResourceId": { "value": "${AZURE_APPLICATION_INSIGHTS_RESOURCE_ID=}" },
     "aiAccountName": { "value": "${AZURE_AI_ACCOUNT_NAME}" },
     "aiProjectName": { "value": "${AZURE_AI_PROJECT_NAME}" },
     "agentEndpoint": { "value": "${AGENT_WELL_ARCHITECTED_AGENT_RESPONSES_ENDPOINT=}" },
