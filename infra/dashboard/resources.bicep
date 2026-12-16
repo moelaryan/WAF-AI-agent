@@ -311,6 +311,9 @@ resource dashboard 'Microsoft.App/containerApps@2024-03-01' = {
             { name: 'WAF_REQUIRE_AUTH', value: 'true' }
             // Only these principals may use the store API that the hosted agent calls.
             { name: 'WAF_STORE_PRINCIPALS', value: join(allowedPrincipals, ',') }
+            // Identities whose read access the Scan scope page checks.
+            { name: 'WAF_DASHBOARD_PRINCIPAL_ID', value: identity.properties.principalId }
+            { name: 'WAF_AGENT_PRINCIPAL_ID', value: agentPrincipalId }
           ])
           probes: [
             { type: 'Liveness', httpGet: { path: '/healthz', port: 8000 }, periodSeconds: 30 }

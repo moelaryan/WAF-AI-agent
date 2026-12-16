@@ -72,6 +72,16 @@ module scanAccess 'scan-access.bicep' = [for subscriptionId in subscriptionIds: 
   }
 }]
 
+// The hosted agent scans and reads live configuration with its own identity, so it gets the same roles.
+module agentScanAccess 'scan-access.bicep' = [for subscriptionId in (empty(agentPrincipalId) ? [] : subscriptionIds): {
+  name: 'waf-agent-access-${uniqueString(subscriptionId, environmentName)}'
+  scope: subscription(subscriptionId)
+  params: {
+    principalId: agentPrincipalId
+    roleIds: scanRoles
+  }
+}]
+
 output WAF_REGISTRY_ENDPOINT string = resources.outputs.registryLoginServer
 output WAF_COSMOS_ENDPOINT string = resources.outputs.cosmosEndpoint
 output WAF_DASHBOARD_URL string = resources.outputs.dashboardUrl

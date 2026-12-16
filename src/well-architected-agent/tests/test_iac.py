@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from waf import iac, store, tools
+from waf import iac, store, terraform, tools
 from waf.iac import (
     IacError,
     IacResource,
@@ -19,6 +19,8 @@ from waf.iac import (
     _collect,
     analyze,
     analyzer_available,
+    check_baseline,
+    detect_language,
     entry_points,
     extract_files,
     module_path,
@@ -35,6 +37,7 @@ from waf.models import Pillar
 from waf.store import CosmosStore, FileStore
 
 SAMPLE = Path(__file__).resolve().parents[2] / "dashboard" / "samples" / "contoso-web"
+TF_SAMPLE = SAMPLE.parent / "contoso-tf"
 
 
 def make_zip(entries: dict[str, str]) -> bytes:
@@ -265,11 +268,24 @@ class IacToolTests(unittest.TestCase):
         api.start_iac_review.assert_awaited_once_with({"main.bicep": "param a string"}, "chat", "Azure.Pillar.Security")
         self.assertEqual(result["rules_failed"], 2)
 
+    def test_review_iac_terraform_through_dashboard_api(self):
+        self.assertIn("only available for Bicep", self.call(tools.review_iac, files={"main.tf": ""}, baseline="Azure.MCSB.v1")["error"])
+        self.assertIn("error", self.call(tools.review_iac, files={"main.tf": 'module "a" {\n  source = "hashicorp/x/azurerm"\n}'}))
+        api = mock.MagicMock(spec=store.ApiStore)
+        api.start_iac_review = mock.AsyncMock(return_value={"review_id": "iac-20260101-000000-abcd", "status": "running"})
+        api.iac_review_status = mock.AsyncMock(return_value={"status": "completed"})
+        api.load_iac_review = mock.AsyncMock(return_value=sample_review())
+        api.load_profile = mock.AsyncMock(return_value=Profile())
+        tools._store = api
+        with mock.patch("waf.tools.asyncio.sleep", new=mock.AsyncMock()):
+            self.call(tools.review_iac, files={"main.tf": "", "terraform.tfvars": ""})
+        api.start_iac_review.assert_awaited_once_with({"main.tf": "", "terraform.tfvars": ""}, "chat", "Azure.Default")
+
 
 def _psrule_installed() -> bool:
     if os.environ.get("WAF_IAC_INTEGRATION") != "1":
         return False
-    available, _ = analyzer_available()
+    available, _ = analyzer_available("bicep")
     if not available:
         return False
     check = subprocess.run([iac.pwsh_path(), "-NoProfile", "-Command", "if (Get-Module -ListAvailable PSRule.Rules.Azure) { 'yes' }"],
@@ -304,6 +320,223 @@ class AnalyzerIntegrationTests(unittest.TestCase):
         self.assertTrue(review.compile_errors and review.compile_errors[0].startswith("broken.bicep"))
         self.assertIn("stcontosoreal01", {r.name for r in review.resources})
         self.assertNotIn("Azure.Storage.UseReplication", {f.rule for f in review.failures})
+
+
+def _misconfig(rule, status="FAIL", severity="HIGH", title="Storage accounts should enforce TLS 1.2", resource="azurerm_storage_account.st",
+               provider="Azure", line=7, message="Bad", occurrences=None):
+    return {"ID": rule, "AVDID": "", "Title": title, "Message": message, "Resolution": "Fix it", "Severity": severity,
+            "PrimaryURL": f"https://avd.aquasec.com/misconfig/{rule.lower()}", "Status": status,
+            "CauseMetadata": {"Resource": resource, "Provider": provider, "Service": "storage", "StartLine": line,
+                              "Occurrences": occurrences or []}}
+
+
+TRIVY_OUTPUT = {"SchemaVersion": 2, "Results": [
+    {"Target": ".", "Misconfigurations": [_misconfig("AZU-0001", "PASS"), _misconfig("AZU-0002", "PASS"),
+                                          _misconfig("AWS-0019", "PASS", provider="AWS")]},
+    {"Target": "main.tf", "Misconfigurations": [
+        _misconfig("AZU-0011", severity="CRITICAL", line=17, message="Storage account uses an insecure TLS version."),
+        _misconfig("AZU-0059", line=17, message="Insecure TLS."), _misconfig("AZU-0059", line=19, message="No HTTPS."),
+        _misconfig("AZU-0058", severity="LOW", title="Storage account should use geo-redundant replication", line=16),
+        _misconfig("AZU-0057", severity="MEDIUM", title="Storage account should have logging enabled"),
+        _misconfig("AZU-0099", severity="UNKNOWN", title="Something new"),
+        _misconfig("AWS-0086", title="S3 bucket public", resource="aws_s3_bucket.b", provider="AWS"),
+    ]},
+    {"Target": "modules/net/main.tf", "Misconfigurations": [_misconfig(
+        "AZU-0050", severity="CRITICAL", title="Security group should not allow unrestricted ingress to SSH port from any IP address.",
+        resource="module.net", line=14, occurrences=[
+            {"Resource": "security_rule", "Filename": "modules/net/main.tf"},
+            {"Resource": "azurerm_network_security_group.nsg", "Filename": "modules/net/main.tf"},
+            {"Resource": "module.net", "Filename": "main.tf"}])]},
+]}
+
+TF_MAIN = '''# module "commented" { source = "git::https://example.com/x.git" }
+variable "location" {
+  default = "eastus2"
+}
+variable "name" { type = string }
+locals {
+  script = <<-EOT
+    module "inside_heredoc" { source = "hashicorp/x/azurerm" }
+  EOT
+  tags = { owner = "team-${var.name}-{x}", "a" = "}" }
+}
+resource "azurerm_storage_account" "st" {
+  name = "st${replace(var.name, "-", "")}"
+  network_rules {
+    default_action = "Deny"
+  }
+}
+module "net" {
+  source   = "./modules/net"
+  location = var.location
+}
+'''
+
+
+class TerraformTests(unittest.TestCase):
+    def test_language_detection(self):
+        self.assertEqual(detect_language({"main.tf": "", "prod.tfvars": ""}), "terraform")
+        self.assertEqual(detect_language({"main.bicep": "", "arm.json": "{}"}), "bicep")
+        with self.assertRaisesRegex(IacError, "mixes Terraform"):
+            detect_language({"main.tf": "", "main.bicep": ""})
+        arm = json.dumps({"$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#"})
+        upload = extract_files(make_zip({"p/main.tf": "", "p/package.json": "{}", "p/arm.json": arm, "p/.terraform/m.tf": ""}), "p.zip")
+        self.assertEqual(set(upload), {"main.tf", "arm.json"})
+        with self.assertRaises(IacError):
+            validate_references(upload)
+        self.assertEqual(extract_files(b'resource "x" "y" {}', "main.tf"), {"main.tf": 'resource "x" "y" {}'})
+        self.assertEqual(normalize_files({"main.tf": "", "notes.json": "{}"}), {"main.tf": ""})
+
+    def test_baselines(self):
+        check_baseline("terraform", "Azure.Pillar.Security")
+        check_baseline("bicep", "Azure.MCSB.v1")
+        with self.assertRaisesRegex(IacError, "only available for Bicep"):
+            check_baseline("terraform", "Azure.MCSB.v1")
+        with self.assertRaises(IacError):
+            check_baseline("terraform", "Nope")
+
+    def test_hcl_structure_ignores_comments_strings_and_heredocs(self):
+        calls = terraform.module_calls({"main.tf": TF_MAIN})
+        self.assertEqual([(c["name"], c["source"], c["target"], c["line"]) for c in calls], [("net", "./modules/net", "modules/net", 18)])
+        files = {"main.tf": TF_MAIN, "modules/net/main.tf": 'variable "location" {}\nresource "azurerm_network_security_group" "nsg" {}\n',
+                 "terraform.tfvars": 'location = "westus3"\n'}
+        self.assertEqual(terraform.root_modules(files), [""])
+        self.assertEqual(terraform.module_paths(files), {"": [], "modules/net": ["net"]})
+        self.assertEqual(terraform.variable_files(files, [""]), ["terraform.tfvars"])
+        self.assertEqual(terraform.unset_variables(files, [""], ["terraform.tfvars"]), {".": ["name"]})
+        self.assertEqual([(r.type, r.name, r.module_path) for r in terraform.declared_resources(files)],
+                         [("azurerm_storage_account", "st", []), ("azurerm_network_security_group", "nsg", ["net"])])
+        self.assertEqual(terraform.variable_files({"envs/dev.tfvars": "", "main.tf": ""}, [""]), ["envs/dev.tfvars"])
+        self.assertEqual(terraform.variable_files({"dev.tfvars": "", "prod.tfvars": "", "main.tf": ""}, [""]), [])
+
+    def test_reference_validation(self):
+        validate_references({"main.tf": TF_MAIN, "modules/net/main.tf": 'module "x" {\n  source = "../shared"\n}\n'
+                             'locals {\n  a = file("${path.module}/data.txt")\n  b = file(var.path)\n}\n'})
+        for bad in (
+            'module "a" {\n  source = "Azure/avm-res-storage-storageaccount/azurerm"\n}',
+            'module "a" {\n  source = "git::https://github.com/x/y.git"\n}',
+            'module "a" {\n  source = "https://example.com/m.zip"\n}',
+            'module "a" {\n  source = "github.com/x/y"\n}',
+            'module "a" {\n  source = "../../outside"\n}',
+            'module "a" {\n  source = "/opt/modules/a"\n}',
+            'module "a" {\n  source = var.where\n}',
+            'locals {\n  a = file("/etc/passwd")\n}',
+            'locals {\n  a = templatefile("../../../proc/self/environ", {})\n}',
+            'locals {\n  a = filebase64("${path.module}/../../../x")\n}',
+            'locals {\n  a = file("C:/Windows/win.ini")\n}',
+        ):
+            with self.subTest(bad=bad), self.assertRaises(IacError):
+                validate_references({"envs/main.tf": bad})
+
+    def test_pillar_keywords(self):
+        cases = {
+            "Storage account should use geo-redundant replication": Pillar.RELIABILITY,
+            "Key vault should have purge protection enabled": Pillar.RELIABILITY,
+            "Ensure AKS cluster is configured across availability zones": Pillar.RELIABILITY,
+            "Storage account should have logging enabled": Pillar.OPERATIONAL_EXCELLENCE,
+            "Diagnostic settings should be configured": Pillar.OPERATIONAL_EXCELLENCE,
+            "Activity log profile should capture all activities": Pillar.OPERATIONAL_EXCELLENCE,
+            "Threat alerts should be enabled on databases": Pillar.SECURITY,
+            "Storage account used for logs should be encrypted with customer-managed keys": Pillar.SECURITY,
+            "Key vault should have the network acl block specified": Pillar.SECURITY,
+            "Login to the catalog": Pillar.SECURITY,
+        }
+        for title, pillar in cases.items():
+            with self.subTest(title=title):
+                self.assertEqual(terraform.pillar_for(title), pillar)
+
+    def test_map_results(self):
+        failures, passed, notes = terraform.map_results(TRIVY_OUTPUT)
+        self.assertEqual(passed, 2)
+        self.assertEqual(notes, ["Skipped 1 failed non-Azure AWS checks."])
+        by_rule = {f.rule: f for f in failures}
+        self.assertEqual(set(by_rule), {"AZU-0011", "AZU-0059", "AZU-0058", "AZU-0057", "AZU-0099", "AZU-0050"})
+        self.assertEqual([by_rule[r].severity for r in ("AZU-0011", "AZU-0059", "AZU-0057", "AZU-0058", "AZU-0099")],
+                         ["High", "High", "Medium", "Low", "Low"])
+        tls = by_rule["AZU-0011"]
+        self.assertEqual((tls.resource_type, tls.resource_name, tls.template, tls.line, tls.pillar),
+                         ("azurerm_storage_account", "st", "main.tf", 17, "Security"))
+        self.assertEqual(tls.docs_url, "https://avd.aquasec.com/misconfig/azu-0011")
+        self.assertEqual(by_rule["AZU-0059"].reasons, ["Insecure TLS.", "No HTTPS."])
+        self.assertEqual(by_rule["AZU-0058"].pillar, "Reliability")
+        ssh = by_rule["AZU-0050"]
+        self.assertEqual((ssh.resource_type, ssh.resource_name, ssh.module_path, ssh.template),
+                         ("azurerm_network_security_group", "nsg", ["net"], "modules/net/main.tf"))
+        reliability, _, _ = terraform.map_results(TRIVY_OUTPUT, Pillar.RELIABILITY)
+        self.assertEqual([f.rule for f in reliability], ["AZU-0058"])
+
+    def test_nested_module_address(self):
+        self.assertEqual(terraform._target({"Resource": "module.app.module.db[0].azurerm_mssql_server.sql"}),
+                         ("azurerm_mssql_server", "sql", ["app", "db"]))
+        self.assertEqual(terraform._target({"Resource": "data.azurerm_client_config.current"}), ("azurerm_client_config", "current", []))
+
+    def test_review_views_use_trivy(self):
+        failures, passed, _ = terraform.map_results(TRIVY_OUTPUT)
+        review = IacReview(review_id="iac-20260101-000000-tf01", name="tf", baseline="Azure.Default", language="terraform",
+                           created_at=datetime.now(timezone.utc), files=["main.tf"], failures=failures, passed=passed)
+        self.assertEqual({f.source.value for f in review_findings(review)}, {"Trivy"})
+        summary = review_summary(review, Profile())
+        self.assertEqual((summary["lens"], summary["language"]), ("All Azure checks (Trivy)", "terraform"))
+        top = next(item for item in summary["recommendations"] if item["rule"] == "AZU-0011")
+        self.assertEqual(top["docs_url"], "https://avd.aquasec.com/misconfig/azu-0011")
+        self.assertEqual(top["targets"][0]["line"], 17)
+
+    def test_trivy_runs_offline_without_credentials(self):
+        home = Path(tempfile.gettempdir()) / "waf-iac-x" / "home"
+        command = terraform.trivy_command("trivy", home, home / "out.json", ["terraform.tfvars"], 120)
+        for flag in ("--skip-check-update", "--skip-version-check", "--disable-telemetry", "--include-non-failures"):
+            self.assertIn(flag, command)
+        self.assertEqual(command[command.index("--misconfig-scanners") + 1], "terraform")
+        self.assertEqual(command[command.index("--config") + 1], "")
+        self.assertEqual(command[command.index("--tf-vars") + 1], "terraform.tfvars")
+        with mock.patch.dict(os.environ, {"TRIVY_CHECKS_BUNDLE_REPOSITORY": "evil", "TRIVY_PASSWORD": "p", "AZURE_CLIENT_SECRET": "s",
+                                          "HTTPS_PROXY": "http://corp:8080", "PATH": os.environ.get("PATH", "")}):
+            env = terraform.trivy_env(home)
+        self.assertFalse({"TRIVY_CHECKS_BUNDLE_REPOSITORY", "TRIVY_PASSWORD", "AZURE_CLIENT_SECRET"} & set(env))
+        self.assertEqual((env["HTTPS_PROXY"], env["HTTP_PROXY"]), (terraform.DEAD_PROXY, terraform.DEAD_PROXY))
+
+    def test_availability_is_per_language(self):
+        with mock.patch.object(terraform, "trivy_path", return_value=None), \
+                mock.patch.object(iac, "bicep_path", return_value="bicep"), mock.patch.object(iac, "pwsh_path", return_value="pwsh"):
+            self.assertEqual(analyzer_available("bicep"), (True, ""))
+            available, reason = analyzer_available("terraform")
+            self.assertFalse(available)
+            self.assertIn("Trivy", reason)
+            self.assertTrue(analyzer_available()[0])
+            with self.assertRaisesRegex(IacError, "Trivy"):
+                analyze({"main.tf": ""}, "tf")
+
+
+def _trivy_installed() -> bool:
+    return os.environ.get("WAF_IAC_INTEGRATION") == "1" and bool(terraform.trivy_path())
+
+
+@unittest.skipUnless(_trivy_installed(), "set WAF_IAC_INTEGRATION=1; needs Trivy (trivy on PATH or WAF_TRIVY_PATH)")
+class TerraformIntegrationTests(unittest.TestCase):
+    def test_sample_project(self):
+        files = {p.relative_to(TF_SAMPLE).as_posix(): p.read_text(encoding="utf-8") for p in TF_SAMPLE.rglob("*.tf")}
+        review = analyze(files, "tf sample")
+        self.assertEqual(review.status, "completed", review.error)
+        self.assertTrue(review.tools["trivy"])
+        self.assertEqual(review.parameters_assumed, {".": ["sql_admin_password"]})
+        by_rule = {f.rule: f for f in review.failures}
+        self.assertTrue({"AZU-0011", "AZU-0007", "AZU-0016", "AZU-0050"} <= set(by_rule), sorted(by_rule))
+        tls = by_rule["AZU-0011"]
+        self.assertEqual((tls.template, tls.resource_name, tls.severity, tls.pillar), ("main.tf", "data", "High", "Security"))
+        self.assertIn("min_tls_version", files["main.tf"].splitlines()[tls.line - 1])
+        self.assertEqual(by_rule["AZU-0050"].module_path, ["network"])
+        self.assertEqual(by_rule["AZU-0016"].pillar, "Reliability")
+        self.assertGreater(review.passed, 0)
+        self.assertEqual(review.compile_errors, [])
+        reliability = analyze(files, "tf sample", "Azure.Pillar.Reliability")
+        self.assertEqual({f.pillar for f in reliability.failures}, {"Reliability"})
+
+    def test_parse_errors_are_reported(self):
+        files = {"main.tf": 'resource "azurerm_storage_account" "a" {\n  min_tls_version = "TLS1_0"\n}\n', "broken.tf": 'resource "x" "y" {\n  a =\n'}
+        review = analyze(files, "broken")
+        self.assertEqual(review.status, "completed", review.error)
+        self.assertTrue(any("broken.tf" in error for error in review.compile_errors))
+        self.assertIn("AZU-0011", {f.rule for f in review.failures})
 
 
 if __name__ == "__main__":

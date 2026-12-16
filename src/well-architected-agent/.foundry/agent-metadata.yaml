@@ -15,7 +15,7 @@ environments:
         generationSource: manual-fallback
         # Suite generation (suitegen-Well-Architected-agent-smoke-v5-bb6e423d) failed in data generation,
         # so this suite uses a curated dataset. Rows grade answer shape and grounding, not live Azure facts.
-        datasetFile: .foundry/datasets/well-architected-smoke-v1.jsonl
+        datasetFile: .foundry/datasets/well-architected-smoke-v2.jsonl  # v1 (30 rows) plus utilization, tracking, and scope rows
         evaluators:
           - name: waf_expected_behavior
             version: "1"

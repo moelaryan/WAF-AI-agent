@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from enum import Enum
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .models import Pillar
 
@@ -33,6 +34,34 @@ CRITICALITY_WEIGHT = {
 }
 
 
+_GUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+_REGION = re.compile(r"^[a-z0-9]{2,40}$")
+
+
+def _subscriptions(values: list[str]) -> list[str]:
+    ids = list(dict.fromkeys(value.strip().lower() for value in values if value.strip()))
+    if invalid := [value for value in ids if not _GUID.match(value)]:
+        raise ValueError(f"Not subscription IDs: {invalid}")
+    return ids
+
+
+def _regions(values: list[str]) -> list[str]:
+    regions = list(dict.fromkeys(value.strip().lower().replace(" ", "") for value in values if value.strip()))
+    if invalid := [value for value in regions if not _REGION.match(value)]:
+        raise ValueError(f"Not region names (use names like eastus2): {invalid}")
+    return regions
+
+
+class ScanScope(BaseModel):
+    """What scans cover. Empty subscription_ids means the deployment default (WAF_SUBSCRIPTION_IDS)."""
+
+    subscription_ids: list[str] = Field(default_factory=list, max_length=100)
+    regions: list[str] = Field(default_factory=list, max_length=60)
+
+    _check_subscriptions = field_validator("subscription_ids")(classmethod(lambda cls, v: _subscriptions(v)))
+    _check_regions = field_validator("regions")(classmethod(lambda cls, v: _regions(v)))
+
+
 class PillarGoal(BaseModel):
     priority: Priority = Priority.MEDIUM
     objective: str = Field(default="", max_length=500)
@@ -45,17 +74,40 @@ class Application(BaseModel):
     resource_groups: list[str] = Field(default_factory=list)
     # Tag key -> value; '*' matches any value. A resource matches if it or its resource group carries the tag.
     tags: dict[str, str] = Field(default_factory=dict)
+    # Whole subscriptions that belong to the application.
+    subscriptions: list[str] = Field(default_factory=list)
+    # Optional filters that narrow the scope above (or, alone, select every resource in them).
+    regions: list[str] = Field(default_factory=list)
+    resource_types: list[str] = Field(default_factory=list)
 
     @field_validator("resource_groups")
     @classmethod
     def _dedupe_groups(cls, groups: list[str]) -> list[str]:
         return list(dict.fromkeys(group.strip() for group in groups if group.strip()))
 
+    _check_subscriptions = field_validator("subscriptions")(classmethod(lambda cls, v: _subscriptions(v)))
+    _check_regions = field_validator("regions")(classmethod(lambda cls, v: _regions(v)))
+
+    @field_validator("resource_types")
+    @classmethod
+    def _types(cls, types: list[str]) -> list[str]:
+        cleaned = list(dict.fromkeys(t.strip().lower() for t in types if t.strip()))
+        if invalid := [t for t in cleaned if not re.match(r"^[a-z0-9.]+(/[a-z0-9]+)+$", t)]:
+            raise ValueError(f"Not ARM resource types (e.g. microsoft.web/sites): {invalid}")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _has_scope(self) -> "Application":
+        if not (self.resource_groups or self.tags or self.subscriptions or self.regions or self.resource_types):
+            raise ValueError("An application needs at least one of resource groups, tags, subscriptions, regions, or resource types.")
+        return self
+
 
 class Profile(BaseModel):
     goals: dict[Pillar, PillarGoal] = Field(default_factory=lambda: {pillar: PillarGoal() for pillar in Pillar})
     cost_reduction_target_percent: float | None = Field(default=None, ge=0, le=100)
     applications: list[Application] = Field(default_factory=list)
+    scope: ScanScope = Field(default_factory=ScanScope)
     updated_at: datetime | None = None
 
     @field_validator("goals")
@@ -87,5 +139,9 @@ class Profile(BaseModel):
             },
             "cost_reduction_target_percent": self.cost_reduction_target_percent,
             "applications": [app.model_dump(mode="json", exclude_defaults=True) for app in self.applications],
+            "scan_scope": {
+                "subscription_ids": self.scope.subscription_ids or "deployment default",
+                "regions": self.scope.regions or "all",
+            },
             "is_default": self.is_default(),
         }

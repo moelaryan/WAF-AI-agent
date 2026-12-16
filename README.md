@@ -4,7 +4,7 @@ An AI agent that reviews your Azure environment against the five pillars of the 
 
 It runs as a [hosted agent on Microsoft Foundry Agent Service](https://learn.microsoft.com/azure/foundry/agents/concepts/hosted-agents), built with [Microsoft Agent Framework](https://github.com/microsoft/agent-framework), with a web dashboard on Azure Container Apps.
 
-> **Status:** Milestone 6 (demo readiness). Environment scans, ranked recommendations, goal editing, remediation tabs, chat, daily scans, and pre-deployment IaC review, with Foundry tracing, batch and continuous evaluation, and a [demo script](docs/demo-script.md).
+> **Status:** Milestone 7. Environment scans with Azure Monitor utilization, a scan scope you choose with access checks, ranked recommendations, goal and application editing, remediation tabs, status tracking verified by each scan, chat, daily scans, and pre-deployment IaC review for Bicep, ARM, and Terraform, with Foundry tracing, batch and continuous evaluation, and a [demo script](docs/demo-script.md).
 
 ## Architecture
 
@@ -34,13 +34,18 @@ Deterministic collectors gather the evidence; the model only ranks, explains, an
 | Microsoft Defender for Cloud | Resource Graph `securityresources`, unhealthy assessments | Security |
 | Azure Proactive Resiliency Library | Bundled [APRL](https://github.com/Azure/Azure-Proactive-Resiliency-Library-v2) Resource Graph queries, run only for resource types present | Reliability (Scalability → Performance, Monitoring → Operational Excellence) |
 | WAF agent rules | Custom Resource Graph checks for gaps (idle VMs, empty plans, unattached disks, unused public IPs, HDD OS disks) | Cost, Performance |
+| Azure Monitor metrics | 14 days of daily CPU (average and peak) for running VMs, App Service plans, and single Azure SQL databases, up to 300 resources per scan. Average below 5% with peak below 20% is underused; average above 80% is saturated. | Cost (downsize), Performance (scale up or out) |
 | Azure Cost Management | Actual cost for the last 30 days by resource and service | Cost context and savings estimates |
 
-Findings get stable IDs (`F-xxxxxxxxxxxx`). The scanner removes duplicates across sources (an APRL check that restates an Advisor recommendation is merged into the Advisor finding and noted under `also_reported_by`), attaches each resource's 30-day cost, and ranks by severity, savings, and pillar. A collector failure doesn't fail the scan; it's reported in the collector status.
+Findings get stable IDs (`F-xxxxxxxxxxxx`). The scanner removes duplicates across sources (an APRL check that restates an Advisor recommendation is merged into the Advisor finding and noted under `also_reported_by`; utilization on a resource Advisor already flags for the same pillar is added to the Advisor finding as `evidence.utilization`), attaches each resource's 30-day cost and region, and ranks by severity, savings, and pillar. Underused resources get an estimated saving of half their cost (one size or tier smaller), labeled as an estimate. A collector failure doesn't fail the scan; it's reported in the collector status.
+
+### Scan scope
+
+Scans cover the subscriptions and regions selected under **Scan scope** on the dashboard's **Goals & apps** page; with no selection saved, they use `WAF_SUBSCRIPTION_IDS`. The page lists every subscription the dashboard's identity can read and checks, from role assignments, whether the dashboard and the agent identities have Reader, Security Reader, and Cost Management Reader (Owner or Contributor also counts, and assignments at a management group apply). For anything missing, including a subscription you add by ID that the dashboard can't see yet, it shows the `az role assignment create` commands for an owner to run. The dashboard never assigns roles itself. A region selection keeps only resources in those regions, plus global ones; spend totals still cover whole subscriptions.
 
 ### Goal-aligned prioritization
 
-The **goal profile** sets a priority (High, Medium, Low, or Off) and an optional objective for each pillar, a cost-reduction target, and **applications** defined by resource groups or tags with a criticality (Mission-critical, Business-critical, Standard, Non-production). The agent edits it in conversation (`set_pillar_goal`, `set_cost_reduction_target`, `define_application`), and `discover_applications` suggests candidates from tags and resource groups. You can also edit it on the dashboard's **Goals & apps** page. A `profile.json` deployed next to `main.py` seeds the shared store when it has no profile yet; copy [profile.example.json](src/well-architected-agent/profile.example.json) to start. It's git-ignored because it names your resource groups.
+The **goal profile** sets a priority (High, Medium, Low, or Off) and an optional objective for each pillar, a cost-reduction target, and **applications** with a criticality (Mission-critical, Business-critical, Standard, Non-production). Resource groups, a tag, and whole subscriptions select an application's resources; regions and resource types narrow the selection, or on their own select every matching resource (for example, every App Service app in East US 2). The agent edits it in conversation (`set_pillar_goal`, `set_cost_reduction_target`, `define_application`), and `discover_applications` suggests candidates from tags and resource groups. You can also edit it on the dashboard's **Goals & apps** page. A `profile.json` deployed next to `main.py` seeds the shared store when it has no profile yet; copy [profile.example.json](src/well-architected-agent/profile.example.json) to start. It's git-ignored because it names your resource groups.
 
 Recommendations come in three levels, like the AWS Well-Architected Agent:
 
@@ -58,17 +63,32 @@ Recommendations come in three levels, like the AWS Well-Architected Agent:
 
 Other tools: `run_environment_scan`, `get_scan_summary`, `list_findings`, `get_finding_details`, `get_cost_summary`, `get_profile`, `remove_application`. If Cost Management throttles a scan, cost data from a previous scan of the same subscriptions within 24 hours is reused and labeled.
 
+### Tracking
+
+Each finding can carry a status, recorded on the recommendation page (for all its resources or the ones you check), on the **Tracking** page, or by the agent when you ask it to (`set_finding_status`, `list_tracked_findings`):
+
+| Status | Meaning |
+|---|---|
+| In progress | A fix is planned or underway. |
+| Fixed | You've made the change. The next scan verifies it: if the finding is gone it becomes **Resolved**; if it's still there it reopens with a note. |
+| Accepted risk | A conscious decision, with a required reason and an optional review date. Hidden from rankings until the review date passes. |
+| Dismissed | Not applicable or a false positive, with a required reason. Hidden from rankings. |
+| Resolved | Set by a scan when a tracked finding is no longer detected. If it comes back, it reopens. |
+
+Statuses are stored per finding ID, which is stable across scans, and a scan only resolves findings in subscriptions and regions it covered. Rankings, application reports, and architecture themes leave out accepted-risk and dismissed findings; **Show accepted and dismissed** (or `include_suppressed`) brings them back. A status records a decision; it doesn't change anything in Azure.
+
 ### Pre-deployment IaC review
 
-Like the AWS agent's architecture review of uploaded IaC, the **IaC review** page (and the `review_iac` agent tool) checks Bicep and ARM templates before they're deployed:
+Like the AWS agent's architecture review of uploaded IaC, the **IaC review** page (and the `review_iac` agent tool) checks Bicep, ARM, and Terraform before it's deployed:
 
-1. Upload a `.zip` of a Bicep project, a `.bicep` or `.bicepparam` file, or an ARM template, and pick a rule set: all pillars (`Azure.Default`), a single Well-Architected pillar baseline, or the Microsoft cloud security benchmark.
-2. The dashboard finds the entry points (`.bicepparam` files, Bicep files no other file references as a module, and ARM templates), compiles them with the Bicep CLI, and writes a parameters file. Values come from `.bicepparam` or `*.parameters.json`; any other required parameter gets a labeled placeholder.
+1. Upload a `.zip` of a Bicep or Terraform project, a `.bicep`, `.bicepparam`, or `.tf` file, or an ARM template, and pick a rule set: all pillars (`Azure.Default`), a single Well-Architected pillar baseline, or the Microsoft cloud security benchmark (Bicep and ARM only). The language is detected from the files; one upload can't mix Terraform with Bicep or ARM.
+2. For Bicep and ARM, the dashboard finds the entry points (`.bicepparam` files, Bicep files no other file references as a module, and ARM templates), compiles them with the Bicep CLI, and writes a parameters file. Values come from `.bicepparam` or `*.parameters.json`; any other required parameter gets a labeled placeholder.
 3. [PSRule for Azure](https://azure.github.io/PSRule.Rules.Azure/) evaluates the expanded resources, including resources inside modules. Each failed rule carries its Well-Architected pillar, severity, reasons, and documentation link, and is mapped back to its template and module.
-4. Failed rules are grouped across resources and ranked against your goal profile, with the same impact, effort, and trade-off model as scan findings.
-5. **Generate agent review** asks the agent for a summary, the top risks, minimal Bicep changes to your files, and trade-offs and gaps, grounded in the rule results (`get_iac_review`) and your source (`get_iac_source`).
+4. For Terraform, [Trivy](https://trivy.dev/) (`trivy config`) evaluates the root modules and local modules statically with its built-in Azure checks: no `terraform init`, plan, state, or credentials. Variables come from `terraform.tfvars` and `*.auto.tfvars` (or a lone other `.tfvars`); the review lists variables that have no value. Severity maps CRITICAL and HIGH to High, MEDIUM to Medium, and LOW to Low. Trivy doesn't tag pillars, so a keyword table in `waf/terraform.py` assigns one (backup, replication, zones, soft delete, and purge protection to Reliability; logging, diagnostics, monitoring, and alerts to Operational Excellence; everything else to Security). A pillar rule set keeps only the checks mapped to it. Each failed check (for example `AZU-0011`) has its resource, module, file and line, resolution, and Aqua documentation link.
+5. Failed rules are grouped across resources and ranked against your goal profile, with the same impact, effort, and trade-off model as scan findings.
+6. **Generate agent review** asks the agent for a summary, the top risks, minimal changes to your Bicep or Terraform files, and trade-offs and gaps, grounded in the rule results (`get_iac_review`) and your source (`get_iac_source`).
 
-Uploads are limited to 5 MB and to `.bicep`, `.bicepparam`, and `.json` files (`bicepconfig.json` is ignored). File references that leave the upload, private registry modules, and template specs are rejected, and the compiler runs without the app's credentials. Reviews are stored for 30 days. Don't upload files that contain secrets. A sample project with deliberate issues is in [src/dashboard/samples/contoso-web](src/dashboard/samples/contoso-web); use **Try the sample project** on the IaC review page.
+Uploads are limited to 5 MB and to `.bicep`, `.bicepparam`, `.json`, `.tf`, and `.tfvars` files (`bicepconfig.json`, hidden folders such as `.terraform`, and non-ARM `.json` files in Terraform uploads are ignored). Bicep file references that leave the upload, private registry modules, and template specs are rejected, and the compiler runs without the app's credentials. Terraform module sources must be local folders inside the upload (registry, Git, and URL sources are rejected, because Trivy would otherwise download them), literal `file()` paths can't leave the upload, and Trivy runs with check updates, version checks, and telemetry off, a temporary home and cache, no credentials, and a proxy that points nowhere, so it uses only the checks embedded in the pinned binary and can't reach the network. Reviews are stored for 30 days. Don't upload files that contain secrets. Sample projects with deliberate issues are in [src/dashboard/samples/contoso-web](src/dashboard/samples/contoso-web) (Bicep) and [src/dashboard/samples/contoso-tf](src/dashboard/samples/contoso-tf) (Terraform); use **Try the Bicep sample** or **Try the Terraform sample** on the IaC review page. For local Terraform reviews, install [Trivy](https://trivy.dev/latest/getting-started/installation/) or set `WAF_TRIVY_PATH`.
 
 ## Roadmap
 
@@ -78,6 +98,7 @@ Uploads are limited to 5 MB and to `.bicep`, `.bicepparam`, and `.json` files (`
 4. ✅ **Dashboard** — profile setup, ranked findings, recommendation detail, remediation tabs, chat, private Cosmos DB store, daily scans.
 5. ✅ **IaC review** — upload Bicep or ARM templates for a pre-deployment review with PSRule for Azure, ranked for your goals, plus an agent architecture review.
 6. ✅ **Demo readiness** — Foundry tracing, batch and continuous evaluation, and a [demo script](docs/demo-script.md).
+7. ✅ **Closing gaps with AWS** — scan scope with access checks, application scoping by subscription, region, and resource type, Azure Monitor utilization, finding status tracking with scan verification, and Terraform in the IaC review.
 
 **Future:** a multi-tenant service that customers connect to with a multi-tenant app registration (admin consent, read-only roles, a managed identity as its credential), with data isolated per tenant. Today each tenant deploys its own copy.
 
@@ -105,23 +126,24 @@ azd provision dashboard  # first time only: picks up the agent's endpoint and id
 azd deploy well-architected-agent  # first time only: picks up the dashboard URL for the store API
 ```
 
-The dashboard identity gets Reader, Security Reader, and Cost Management Reader on each subscription in `WAF_SUBSCRIPTION_IDS` automatically. Open `WAF_DASHBOARD_URL` (from `azd env get-values`) and sign in.
+The dashboard identity gets Reader, Security Reader, and Cost Management Reader on each subscription in `WAF_SUBSCRIPTION_IDS` automatically, and so does the hosted agent's identity once it exists (the second `azd provision dashboard`). Open `WAF_DASHBOARD_URL` (from `azd env get-values`) and sign in.
 
 The model deployment uses 300K tokens per minute (`azure.yaml`), because reviews of larger templates and scans send long tool results to the model. After the first provision, the Foundry provider reads deployments from the `AI_PROJECT_DEPLOYMENTS` environment value, so to change capacity later, edit `capacity` in that value in `.azure/<env>/.env` (keep its escaping as it is) and run `azd provision foundry`.
 
-### Grant the agent read access to the scanned subscriptions
+### Scan more subscriptions
 
-The hosted agent can also scan (`run_environment_scan`) with its own Microsoft Entra identity. Grant it read-only roles on every subscription in `WAF_SUBSCRIPTION_IDS`:
+The hosted agent scans (`run_environment_scan`) and reads live configuration with its own Microsoft Entra identity, so it needs the same read-only roles as the dashboard. For subscriptions in `WAF_SUBSCRIPTION_IDS`, `azd provision dashboard` assigns them to both identities. For subscriptions you choose later under **Scan scope**, the page shows the exact commands; they look like this, for each identity:
 
 ```bash
-azd ai agent show --output json   # instance_identity.principal_id
 for role in "Reader" "Security Reader" "Cost Management Reader"; do
   az role assignment create --role "$role" --assignee-object-id <principal-id> \
     --assignee-principal-type ServicePrincipal --scope /subscriptions/<subscription-id>
 done
 ```
 
-Then try it:
+Or add the subscription to `WAF_SUBSCRIPTION_IDS` and run `azd provision dashboard`.
+
+Try the deployed agent:
 
 ```bash
 azd ai agent invoke "What should I fix first for my goals?"
@@ -133,7 +155,7 @@ The scanner also runs as a CLI with your own Azure CLI sign-in. `--data-dir` wri
 
 ```bash
 cd src/well-architected-agent
-python -m waf.cli --data-dir ../../scans scan --subscription <subscription-id>
+python -m waf.cli --data-dir ../../scans scan --subscription <subscription-id> [--region eastus2]
 python -m waf.cli --data-dir ../../scans summary
 python -m waf.cli --data-dir ../../scans profile push profile.json
 python -m waf.cli --data-dir ../../scans iac ../dashboard/samples/contoso-web   # needs pwsh, PSRule.Rules.Azure, and Bicep
@@ -178,7 +200,7 @@ cd src/well-architected-agent && python -m unittest discover -s tests -t .
 cd src/dashboard && python -m unittest discover -s tests -t .
 ```
 
-Set `WAF_IAC_INTEGRATION=1` to also run the IaC review integration tests against the real Bicep CLI and PSRule for Azure (about a minute).
+Set `WAF_IAC_INTEGRATION=1` to also run the IaC review integration tests against the real tools (about a minute): the Bicep CLI and PSRule for Azure for Bicep and ARM, and [Trivy](https://trivy.dev) on `PATH` (or `WAF_TRIVY_PATH`) for Terraform.
 
 ### Evaluation and tracing
 
@@ -186,7 +208,7 @@ The hosted agent sends OpenTelemetry traces to the Foundry project's Application
 
 Quality is measured in Foundry:
 
-- **Batch evaluation** runs the deployed agent on 30 curated questions in [.foundry/datasets/well-architected-smoke-v1.jsonl](src/well-architected-agent/.foundry/datasets/well-architected-smoke-v1.jsonl). They cover ranking, trade-offs, applications, remediation, IaC review, read-only refusals, and prompt injection, and none of them change the goal profile. Each row has an `expected_behavior` rubric. The custom `waf_expected_behavior` evaluator ([definition](src/well-architected-agent/.foundry/evaluators/waf_expected_behavior-v1.json)) grades the shape and grounding of each answer rather than live facts the judge can't verify. Built-in task adherence, intent resolution, tool call accuracy, and indirect attack evaluators run alongside it.
+- **Batch evaluation** runs the deployed agent on 34 curated questions in [.foundry/datasets/well-architected-smoke-v2.jsonl](src/well-architected-agent/.foundry/datasets/well-architected-smoke-v2.jsonl). They cover ranking, trade-offs, applications, remediation, IaC review, utilization, tracking, scan scope, read-only refusals, and prompt injection, and none of them change the goal profile or finding statuses. (`-v1` is the original 30, kept so earlier runs stay comparable.) Each row has an `expected_behavior` rubric. The custom `waf_expected_behavior` evaluator ([definition](src/well-architected-agent/.foundry/evaluators/waf_expected_behavior-v1.json)) grades the shape and grounding of each answer rather than live facts the judge can't verify. Built-in task adherence, intent resolution, tool call accuracy, and indirect attack evaluators run alongside it.
 - **Continuous evaluation** samples up to 20 conversations an hour from Application Insights and scores them with task adherence, intent resolution, tool call accuracy, coherence, relevance, groundedness, and indirect attack.
 
 [.foundry/agent-metadata.yaml](src/well-architected-agent/.foundry/agent-metadata.yaml) records the suite, the last run, and the continuous evaluation configuration. Run a batch evaluation from the Foundry portal or with the Foundry MCP server's `evaluation_agent_batch_eval_create`, then download per-question results:
@@ -224,7 +246,7 @@ Also delete the `waf-dashboard-<environment>` app registration in Microsoft Entr
 
 ## Third-party content
 
-`waf/rules/aprl_rules.json` is derived from the [Azure Proactive Resiliency Library v2](https://github.com/Azure/Azure-Proactive-Resiliency-Library-v2), MIT license (see `waf/rules/APRL-LICENSE.txt`). The dashboard image installs [PSRule](https://github.com/microsoft/PSRule) and [PSRule for Azure](https://github.com/Azure/PSRule.Rules.Azure) (MIT) from the PowerShell Gallery, plus PowerShell 7 and the Bicep CLI (MIT) from their GitHub releases.
+`waf/rules/aprl_rules.json` is derived from the [Azure Proactive Resiliency Library v2](https://github.com/Azure/Azure-Proactive-Resiliency-Library-v2), MIT license (see `waf/rules/APRL-LICENSE.txt`). The dashboard image installs [PSRule](https://github.com/microsoft/PSRule) and [PSRule for Azure](https://github.com/Azure/PSRule.Rules.Azure) (MIT) from the PowerShell Gallery, plus PowerShell 7 and the Bicep CLI (MIT) from their GitHub releases, and [Trivy](https://github.com/aquasecurity/trivy) (Apache 2.0, with its embedded [trivy-checks](https://github.com/aquasecurity/trivy-checks), MIT) from its GitHub release, verified by SHA-256.
 
 ## Responsible AI
 

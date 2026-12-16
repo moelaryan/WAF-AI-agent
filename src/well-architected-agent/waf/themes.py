@@ -78,7 +78,7 @@ THEMES: tuple[Theme, ...] = (
           "Medium", {S: 1, C: -1, O: -1},
           "Private endpoints, firewalls, and DDoS protection add cost and DNS or routing complexity; restricting access can break existing clients."),
     Theme("scalability", "Scalability and performance tiers",
-          r"autoscale|auto-grow|accelerated networking|accelnet|nat gateway|snat|\bhdd\b|\bssd\b|premium|\btier\b|\bsku\b|right-?size|underutiliz|resize",
+          r"autoscale|auto-grow|accelerated networking|accelnet|nat gateway|snat|\bhdd\b|\bssd\b|premium|\btier\b|\bsku\b|right-?size|underutiliz|overutiliz|resize",
           "Medium", {P: 1, R: 1, C: -1},
           "Higher tiers, premium disks, and extra capacity improve performance and headroom but cost more; validate with utilization data."),
 )

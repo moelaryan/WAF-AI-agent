@@ -6,7 +6,8 @@ Usage (from src/well-architected-agent):
   python -m waf.cli profile show
   python -m waf.cli profile push <profile.json>
   python -m waf.cli iac <folder | file.zip | main.bicep> [--baseline Azure.Pillar.Security]
-Subscriptions default to WAF_SUBSCRIPTION_IDS (comma-separated). Data goes to Cosmos DB when
+Subscriptions and regions default to the selection saved in the profile (dashboard Goals & apps page), then
+WAF_SUBSCRIPTION_IDS (comma-separated). Data goes to Cosmos DB when
 WAF_COSMOS_ENDPOINT is set, otherwise to --data-dir, WAF_DATA_DIR, or ~/.waf.
 """
 
@@ -19,7 +20,7 @@ import logging
 import sys
 from pathlib import Path
 
-from .config import subscription_ids_from_env
+from .config import scan_scope
 from .iac import BASELINES, is_iac_file, analyze, extract_files, normalize_files, review_summary
 from .profile import Profile
 from .scanner import run_scan
@@ -66,13 +67,18 @@ async def _run(args: argparse.Namespace, store: Store) -> int:
         _print(summary)
         return 0 if review.status == "completed" else 1
 
-    subscriptions = args.subscription or subscription_ids_from_env()
+    profile = await store.load_profile()
+    if args.subscription:
+        subscriptions, regions = args.subscription, args.region
+    else:
+        subscriptions, regions = scan_scope(profile)
+        regions = args.region or regions
     if not subscriptions:
-        print("No subscriptions. Pass --subscription or set WAF_SUBSCRIPTION_IDS.", file=sys.stderr)
+        print("No subscriptions. Pass --subscription, select them on the dashboard, or set WAF_SUBSCRIPTION_IDS.", file=sys.stderr)
         return 2
-    result = await run_scan(subscriptions, previous=await store.load_latest())
-    location = await store.save_scan(result)
-    _print(build_summary(result, profile=await store.load_profile()))
+    result = await run_scan(subscriptions, previous=await store.load_latest(), regions=regions)
+    location = await store.save_scan_and_reconcile(result)
+    _print(build_summary(result, profile=profile))
     print(f"\nSaved {len(result.findings)} findings to {location}", file=sys.stderr)
     failed = [status.name for status in result.collectors if not status.ok]
     return 3 if failed and len(failed) == len(result.collectors) else 0
@@ -85,6 +91,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     scan = sub.add_parser("scan", help="scan subscriptions and save the result")
     scan.add_argument("--subscription", action="append", default=[], help="subscription ID (repeatable)")
+    scan.add_argument("--region", action="append", default=[], help="limit to this region, e.g. eastus2 (repeatable)")
     sub.add_parser("summary", help="print the summary of the latest saved scan")
     profile = sub.add_parser("profile", help="show or upload the goal profile")
     actions = profile.add_subparsers(dest="action", required=True)

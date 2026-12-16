@@ -130,7 +130,8 @@ details summary { cursor: pointer; color: var(--muted); }
 .sparkline circle { fill: var(--brand); }
 
 .profile-grid td input[type="text"] { width: 100%; }
-.app-row { border: 1px solid var(--line); border-radius: 8px; padding: 12px; margin-bottom: 10px; display: grid; grid-template-columns: 1.2fr 1fr 2fr 1fr auto; gap: 10px; align-items: start; }
+.app-row { border: 1px solid var(--line); border-radius: 8px; padding: 12px; margin-bottom: 10px; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; align-items: start; }
+.app-row input:not([type]), .app-row select { width: 100%; box-sizing: border-box; }
 .app-row .field { display: flex; flex-direction: column; gap: 4px; }
 .app-row input, .app-row select { width: 100%; }
 
@@ -145,3 +146,13 @@ details summary { cursor: pointer; color: var(--muted); }
 
 .toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: #1b1f24; color: #fff; padding: 10px 16px; border-radius: 8px; z-index: 20; font-size: 14px; }
 .empty { text-align: center; padding: 48px 16px; color: var(--muted); }
+
+/* Access and tracking status */
+.badge.ok { color: var(--good); border-color: #b7deb7; background: #f1faf1; }
+.badge.status.in-progress { color: var(--brand); border-color: #b9d3ef; background: #eef5fc; }
+.badge.status.fixed { color: var(--perf); border-color: #a9dcdd; background: #eefafa; }
+.badge.status.accepted-risk { color: #8a5300; border-color: var(--warn-line); background: var(--warn-bg); }
+.badge.status.dismissed { color: var(--muted); background: #f0f1f3; }
+.badge.status.resolved { color: var(--good); border-color: #b7deb7; background: #f1faf1; }
+.badge.status.mixed { color: var(--muted); }
+[hidden] { display: none !important; }

@@ -1,10 +1,11 @@
-"""Pre-deployment review of Bicep and ARM templates with PSRule for Azure.
+"""Pre-deployment review of infrastructure as code: Bicep and ARM with PSRule for Azure, Terraform with Trivy.
 
-The analyzer compiles each entry point with the Bicep CLI, writes a parameters file (using values from
-.bicepparam or ARM parameter files, and labeled placeholders for any other required parameter), then runs
-PSRule for Azure, whose rules map to the Well-Architected pillars. It needs `pwsh` with the PSRule.Rules.Azure
-module and the Bicep CLI, so it runs in the dashboard container; the hosted agent requests reviews through
-the dashboard's API.
+For Bicep and ARM, the analyzer compiles each entry point with the Bicep CLI, writes a parameters file (using
+values from .bicepparam or ARM parameter files, and labeled placeholders for any other required parameter),
+then runs PSRule for Azure, whose rules map to the Well-Architected pillars. It needs `pwsh` with the
+PSRule.Rules.Azure module and the Bicep CLI. Terraform is scanned statically with Trivy's built-in Azure checks
+(see terraform.py). Both run in the dashboard container; the hosted agent requests reviews through the
+dashboard's API.
 """
 
 from __future__ import annotations
@@ -39,7 +40,17 @@ BASELINES = {
     "Azure.Pillar.PerformanceEfficiency": "Performance Efficiency",
     "Azure.MCSB.v1": "Microsoft cloud security benchmark",
 }
-IAC_EXTENSIONS = (".bicep", ".bicepparam", ".json")
+BASELINE_PILLARS = {
+    "Azure.Pillar.Reliability": Pillar.RELIABILITY,
+    "Azure.Pillar.Security": Pillar.SECURITY,
+    "Azure.Pillar.CostOptimization": Pillar.COST,
+    "Azure.Pillar.OperationalExcellence": Pillar.OPERATIONAL_EXCELLENCE,
+    "Azure.Pillar.PerformanceEfficiency": Pillar.PERFORMANCE,
+}
+# Terraform reviews run every Trivy Azure check, then keep the pillar picked (mapped in terraform.py).
+TERRAFORM_BASELINES = {"Azure.Default": "All Azure checks (Trivy)", **{k: v for k, v in BASELINES.items() if k in BASELINE_PILLARS}}
+BICEP, TERRAFORM = "bicep", "terraform"
+IAC_EXTENSIONS = (".bicep", ".bicepparam", ".json", ".tf", ".tfvars")
 # Uploaded Bicep configuration could redirect module registries or credentials, so it's ignored.
 IGNORED_FILES = {"bicepconfig.json"}
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
@@ -97,6 +108,7 @@ class IacReview(BaseModel):
     review_id: str
     name: str
     baseline: str
+    language: str = BICEP
     created_at: datetime
     completed_at: datetime | None = None
     status: str = "completed"
@@ -106,6 +118,7 @@ class IacReview(BaseModel):
     parameters_assumed: dict[str, list[str]] = Field(default_factory=dict)
     compile_errors: list[str] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
     resources: list[IacResource] = Field(default_factory=list)
     failures: list[IacResult] = Field(default_factory=list)
     passed: int = 0
@@ -146,7 +159,7 @@ def is_iac_file(path: str) -> bool:
 
 def _check_sizes(files: dict[str, str]) -> None:
     if not files:
-        raise IacError("No .bicep, .bicepparam, or ARM template (.json) files found.")
+        raise IacError("No .bicep, .bicepparam, ARM template (.json), or Terraform (.tf, .tfvars) files found.")
     if len(files) > MAX_FILES:
         raise IacError(f"Too many files ({len(files)}); the limit is {MAX_FILES}.")
     for path, text in files.items():
@@ -188,10 +201,10 @@ def extract_files(data: bytes, filename: str) -> dict[str, str]:
             if info.file_size > MAX_FILE_CHARS * 4 or total > MAX_TOTAL_CHARS * 4:
                 raise IacError("The .zip expands to more text than the review accepts.")
             files[path] = _decode(archive.read(info), path)
-        files = _strip_common_root(files)
+        files = _strip_common_root(_drop_unrelated_json(files))
     else:
         if not is_iac_file(name):
-            raise IacError("Upload a .zip, .bicep, .bicepparam, or ARM template .json file.")
+            raise IacError("Upload a .zip, .bicep, .bicepparam, ARM template .json, or Terraform .tf file.")
         files = {name: _decode(data, name)}
     _check_sizes(files)
     return files
@@ -203,10 +216,44 @@ def normalize_files(files: dict[str, str]) -> dict[str, str]:
     for path, text in files.items():
         path = _clean_path(path)
         if not is_iac_file(path):
-            raise IacError(f"{path}: only .bicep, .bicepparam, and .json files can be reviewed.")
+            raise IacError(f"{path}: only .bicep, .bicepparam, .json, .tf, and .tfvars files can be reviewed.")
         cleaned[path] = text.lstrip("\ufeff")
+    cleaned = _drop_unrelated_json(cleaned)
     _check_sizes(cleaned)
     return cleaned
+
+
+def _is_terraform(path: str) -> bool:
+    return path.endswith((".tf", ".tfvars"))
+
+
+def _drop_unrelated_json(files: dict[str, str]) -> dict[str, str]:
+    """Terraform projects often carry other .json files; only ARM templates and parameters matter there."""
+    if not any(_is_terraform(path) for path in files):
+        return files
+    return {path: text for path, text in files.items() if not path.endswith(".json")
+            or _is_arm(text, TEMPLATE_SCHEMA) or _is_arm(text, PARAMETERS_SCHEMA)}
+
+
+def detect_language(files: dict[str, str]) -> str:
+    """'terraform' or 'bicep' (Bicep and ARM); one upload can't mix them."""
+    terraform = any(_is_terraform(path) for path in files)
+    if terraform and any(not _is_terraform(path) for path in files):
+        raise IacError("The upload mixes Terraform with Bicep or ARM files; review each language separately.")
+    return TERRAFORM if terraform else BICEP
+
+
+def baselines_for(language: str) -> dict[str, str]:
+    return TERRAFORM_BASELINES if language == TERRAFORM else BASELINES
+
+
+def check_baseline(language: str, baseline: str) -> None:
+    if baseline in baselines_for(language):
+        return
+    if language == TERRAFORM and baseline in BASELINES:
+        raise IacError(f"The {BASELINES[baseline]} rule set is only available for Bicep and ARM; "
+                       "choose all checks or a single pillar for Terraform.")
+    raise IacError(f"Unknown rule set {baseline!r}. Use one of: {', '.join(baselines_for(language))}.")
 
 
 def _references(text: str) -> list[str]:
@@ -217,8 +264,14 @@ def validate_references(files: dict[str, str]) -> None:
     """Every local file reference must stay inside the upload; only public registry modules are allowed.
 
     This keeps the Bicep compiler from reading files outside the review folder and from using the
-    host's Azure credentials to fetch private registry modules or template specs.
+    host's Azure credentials to fetch private registry modules or template specs. Terraform module
+    sources must be local folders inside the upload (see terraform.validate).
     """
+    if detect_language(files) == TERRAFORM:
+        from . import terraform
+
+        terraform.validate(files)
+        return
     problems = []
     for path, text in files.items():
         if not path.endswith((".bicep", ".bicepparam")):
@@ -323,18 +376,34 @@ def pwsh_path() -> str | None:
     return os.environ.get("WAF_PWSH_PATH") or shutil.which("pwsh")
 
 
-def analyzer_available() -> tuple[bool, str]:
+def analyzer_status() -> dict[str, dict[str, Any]]:
+    """Whether each language can be reviewed here, and what's missing if not."""
     missing = [name for name, path in (("Bicep CLI", bicep_path()), ("PowerShell 7 (pwsh)", pwsh_path())) if not path]
-    if missing:
-        return False, f"IaC review needs {' and '.join(missing)} with the PSRule.Rules.Azure module."
-    return True, ""
+    from .terraform import trivy_path
+
+    return {
+        BICEP: {"available": not missing,
+                "reason": f"Bicep and ARM review needs {' and '.join(missing)} with the PSRule.Rules.Azure module." if missing else ""},
+        TERRAFORM: {"available": bool(trivy_path()),
+                    "reason": "" if trivy_path() else "Terraform review needs Trivy (install trivy or set WAF_TRIVY_PATH)."},
+    }
 
 
-_SENSITIVE_ENV = re.compile(r"^(IDENTITY_|MSI_|AZURE_|WAF_|APPSETTING_|APPLICATIONINSIGHTS)|SECRET|TOKEN|PASSWORD|_KEY$|CONNECTION", re.IGNORECASE)
+def analyzer_available(language: str | None = None) -> tuple[bool, str]:
+    """Availability for one language, or for any language when none is given (the reason lists what's missing)."""
+    status = analyzer_status()
+    if language:
+        entry = status[language]
+        return entry["available"], entry["reason"]
+    reasons = " ".join(entry["reason"] for entry in status.values() if entry["reason"])
+    return any(entry["available"] for entry in status.values()), reasons
+
+
+_SENSITIVE_ENV = re.compile(r"^(IDENTITY_|MSI_|AZURE_|WAF_|APPSETTING_|APPLICATIONINSIGHTS|TRIVY_)|SECRET|TOKEN|PASSWORD|_KEY$|CONNECTION", re.IGNORECASE)
 
 
 def scrubbed_env(home: Path) -> dict[str, str]:
-    """Environment for the compiler and PSRule without credentials or app settings."""
+    """Environment for the compiler, PSRule, and Trivy without credentials or app settings."""
     env = {key: value for key, value in os.environ.items() if not _SENSITIVE_ENV.search(key)}
     if os.name != "nt":
         env.update({"HOME": str(home), "XDG_CACHE_HOME": str(home / ".cache")})
@@ -397,11 +466,15 @@ def analyze(
     timeout: float = TIMEOUT_S,
 ) -> IacReview:
     """Compile and evaluate the files. Blocking; run it in a worker thread."""
-    if baseline not in BASELINES:
-        raise IacError(f"Unknown baseline {baseline!r}.")
-    available, why = analyzer_available()
+    language = detect_language(files)
+    check_baseline(language, baseline)
+    available, why = analyzer_available(language)
     if not available:
         raise IacError(why)
+    if language == TERRAFORM:
+        from . import terraform
+
+        return terraform.analyze(files, name, baseline, review_id, timeout)
     validate_references(files)
     started = time.perf_counter()
     review = IacReview(
@@ -545,11 +618,12 @@ def _pillar(value: str) -> Pillar:
 
 def review_findings(review: IacReview) -> list[Finding]:
     findings = []
+    source = Source.IAC_TERRAFORM if review.language == TERRAFORM else Source.IAC
     for result in review.failures:
         location = "/".join([result.template, *result.module_path, result.resource_type, result.resource_name])
         findings.append(Finding(
-            id=make_finding_id(Source.IAC, result.rule, f"{review.review_id}/{location}"),
-            pillar=_pillar(result.pillar), severity=Severity(result.severity), source=Source.IAC,
+            id=make_finding_id(source, result.rule, f"{review.review_id}/{location}"),
+            pillar=_pillar(result.pillar), severity=Severity(result.severity), source=source,
             title=result.synopsis or result.rule, description=result.synopsis, recommendation=result.recommendation,
             category=result.rule, rule_id=result.rule, resource_id=f"iac:{location}",
             resource_name=result.resource_name, resource_type=result.resource_type,
@@ -564,6 +638,7 @@ def review_index_entry(review: IacReview) -> dict[str, Any]:
         "review_id": review.review_id,
         "name": review.name,
         "baseline": review.baseline,
+        "language": review.language,
         "created_at": review.created_at.isoformat(),
         "status": review.status,
         "error": review.error,
@@ -586,6 +661,7 @@ def review_summary(review: IacReview, profile: Profile) -> dict[str, Any]:
     ranked = rank_recommendations(pseudo, profile)
     for item in ranked:
         item["rule"] = item["rule_id"]
+        item["docs_url"] = next((f.learn_more_url for f in by_rule.get(item["rule_id"], []) if f.learn_more_url), "")
         item["targets"] = [
             {"resource": f.resource_name, "type": f.resource_type, "template": f.evidence.get("template"),
              "module_path": f.evidence.get("module_path"), "reasons": f.evidence.get("reasons"), "line": f.evidence.get("line")}
@@ -597,7 +673,7 @@ def review_summary(review: IacReview, profile: Profile) -> dict[str, Any]:
         by_pillar[finding.pillar.value]["total"] += 1
     return {
         **review_index_entry(review),
-        "lens": BASELINES.get(review.baseline, review.baseline),
+        "lens": baselines_for(review.language).get(review.baseline, review.baseline),
         "completed_at": review.completed_at.isoformat() if review.completed_at else None,
         "duration_s": review.duration_s,
         "tools": review.tools,
@@ -606,6 +682,7 @@ def review_summary(review: IacReview, profile: Profile) -> dict[str, Any]:
         "parameters_assumed": review.parameters_assumed,
         "compile_errors": review.compile_errors,
         "errors": review.errors,
+        "notes": review.notes,
         "rules_passed": review.passed,
         "findings_by_pillar": by_pillar,
         "resource_list": [r.model_dump() for r in review.resources],

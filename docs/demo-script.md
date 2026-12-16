@@ -28,15 +28,17 @@ If the audience knows the AWS launch, show the [comparison table](#comparison-wi
 
 ### 2. Declare what matters (2 minutes) — Goals & apps
 
+- **Scan scope**: pick the subscriptions and regions to cover. Each subscription shows whether the dashboard and the agent can read it, with the exact commands to grant missing read-only roles — the Azure version of the IAM role AWS asks customers to create.
 - Pillar priorities (High, Medium, Low, Off) with objectives, and a cost-reduction target.
-- Applications defined by resource groups or tags, each with a criticality from Mission-critical to Non-production.
+- Applications defined by resource groups, tags, or subscriptions, optionally narrowed to regions and resource types, each with a criticality from Mission-critical to Non-production.
 - **Suggested applications**: candidates found from resource groups and tags, with their resources, spend, and findings.
 
 > "Everything downstream is ranked against this. The same finding scores differently on a mission-critical app than on a dev sandbox."
 
 ### 3. What to fix first, and why (4 minutes) — Overview, then Recommendations
 
-- **Overview**: findings by pillar and severity, spend for the last 30 days, estimated savings, scan history, and **Data sources** (Advisor, Defender for Cloud, APRL, custom rules, Cost Management) with their status.
+- **Overview**: findings by pillar and severity, spend for the last 30 days, estimated savings, scan history, and **Data sources** (Advisor, Defender for Cloud, APRL, custom rules, Azure Monitor utilization, Cost Management) with their status.
+- Utilization: underused VMs, App Service plans, and SQL databases show their 14-day average and peak CPU, with an estimated saving; saturated ones show up under Performance Efficiency.
 - **Recommendations**: findings grouped across resources and ranked. Turn on **Quick wins only** to show low-effort items, then open the top recommendation:
   - **Why it's ranked here**: severity, pillar priority, application criticality, breadth, savings, effort, and goal alignment. The ranking is computed in code, so it's explainable and repeatable; the model explains it but doesn't invent it.
   - **Trade-offs** and **goal conflicts**: for example, zone redundancy improves Reliability but costs money, which conflicts with a High cost goal.
@@ -48,7 +50,9 @@ If the audience knows the AWS launch, show the [comparison table](#comparison-wi
 - **Portal**, **Azure CLI**, and **Bicep** tabs, generated from the resource's live configuration and current API versions, with syntax checked against Microsoft Learn.
 - The CLI starts with read-only checks and marks state-changing commands. The Bicep change includes a `what-if` step.
 
-> "The agent's identity is read-only. It generates remediation; it never applies it."
+- **Status**: mark the recommendation (or some of its resources) In progress or Fixed. The next scan verifies Fixed: gone becomes Resolved, still there reopens it. Accepted risk needs a reason and can have a review date; it leaves the ranking until then. Show the **Tracking** page.
+
+> "The agent's identity is read-only. It generates remediation; it never applies it. And you can prove the fix landed: the next scan verifies it."
 
 ### 5. Application and architecture views (3 minutes) — Applications, Architecture
 
@@ -66,19 +70,21 @@ Prompts that demo well:
 3. "Which of my recommendations conflict with my cost-reduction goal?"
 4. "Set Performance Efficiency to Low priority and show me how the top five change." (Goals can be edited in conversation. Set the priority back afterward; the change is saved.)
 5. Paste a short Bicep file: "Review this before I deploy it."
+6. "What have we accepted as risk, and is anything due for review?"
 
 ### 7. Catch issues before deployment (3 minutes) — IaC review
 
 - Open **contoso-web (sample)**: a web app, SQL database, and Key Vault with deliberate issues. Show the findings by pillar with their file and module.
 - Open the agent review: summary, top risks, minimal Bicep changes, and trade-offs.
-- Mention the rule sets: all pillars, a single pillar, or the Microsoft cloud security benchmark, powered by PSRule for Azure.
+- Select **Try the Terraform sample** to show the same experience for Terraform (checks from Trivy, with file and line).
+- Mention the rule sets: all pillars, a single pillar, or (for Bicep and ARM) the Microsoft cloud security benchmark, powered by PSRule for Azure.
 
 > "Shift left: the same goals and ranking apply to templates that haven't been deployed yet."
 
 ### 8. Why you can trust it (2 minutes) — Foundry portal
 
 - **Traces**: open a recent conversation and show the span tree — `invoke_agent`, each `chat` call, and each `execute_tool` call with its tool name. Every answer traces back to the tools it used.
-- **Evaluations**: show the smoke evaluation (30 curated questions covering ranking, trade-offs, remediation, IaC review, read-only refusals, and prompt injection) and the continuous evaluation that scores live conversations every hour. Talking points:
+- **Evaluations**: show the smoke evaluation (34 curated questions covering ranking, trade-offs, remediation, IaC review, utilization, tracking, read-only refusals, and prompt injection) and the continuous evaluation that scores live conversations every hour. Talking points:
   - The custom Well-Architected rubric passes 30 of 30 on the current version; groundedness against the actual tool outputs passes about 80%.
   - Evaluation caught a real issue: asked to "rate my environment out of 100", the agent made up a score. One instruction change fixed it, and the rerun confirmed it.
   - Judges can't verify live Azure data, so the rubric grades grounding, prioritization, trade-offs, and read-only behavior rather than specific facts.
@@ -86,7 +92,7 @@ Prompts that demo well:
 
 ### 9. Close (1 minute)
 
-- Next: a multi-tenant service (customers connect with admin consent and read-only roles), more custom rules, and Terraform for the IaC review.
+- Next: a multi-tenant service (customers connect with admin consent and read-only roles), more custom rules, memory and network utilization, and linking live findings to the customer's IaC repository.
 - The ask: feedback, design partners, and a conversation with the Well-Architected product team about bringing this into the product.
 
 ## Comparison with the AWS Well-Architected Agent (preview)
@@ -96,14 +102,16 @@ Based on the [AWS announcement](https://aws.amazon.com/blogs/aws/announcing-aws-
 | Capability | AWS Well-Architected Agent | This prototype |
 |---|---|---|
 | Business goals per pillar | Yes | Priority, objective, and a cost-reduction target |
-| Application context | Accounts, Regions, services, tags | Resource groups and tags with criticality, plus suggestions |
+| Scope | Accounts and Regions in an agent profile, with a customer-created IAM role | Subscriptions and regions on the Scan scope page, with access checks and the role assignment commands |
+| Application context | Accounts, Regions, services, tags | Resource groups, tags, subscriptions, regions, and resource types, with criticality, plus suggestions |
 | Prioritized recommendations | Ranked by impact and effort against goals | Ranked in code by severity, goals, criticality, breadth, savings, and effort, with the reasons shown |
 | Three levels | Resource, application, architecture | Recommendation, application, architecture themes |
 | Cross-pillar trade-offs | Yes | Yes, with goal conflicts flagged |
 | Remediation options | Console, CLI, updated IaC | Portal, Azure CLI, Bicep |
-| Pre-deployment review | Terraform, CloudFormation, CDK, with a chosen lens | Bicep and ARM, with pillar and security benchmark rule sets |
+| Roll out and verify | Step-by-step instructions to roll out and verify | Status tracking; the next scan verifies fixes and reopens ones still detected |
+| Pre-deployment review | Terraform, CloudFormation, CDK, with a chosen lens | Bicep, ARM, and Terraform, with pillar rule sets (plus the security benchmark for Bicep and ARM) |
 | Programmatic access | API, MCP server, plugins | Dashboard chat and the Foundry agent endpoint |
-| Evidence sources | AWS analysis of configurations, metrics, and topology | Advisor, Defender for Cloud, APRL, custom Resource Graph rules, Cost Management |
+| Evidence sources | AWS analysis of configurations, metrics, and topology | Advisor, Defender for Cloud, APRL, custom Resource Graph rules, Azure Monitor CPU utilization, Cost Management (no topology map yet) |
 | Quality and observability | Not described | Foundry tracing, batch evaluation, continuous evaluation |
 
 ## Questions to expect

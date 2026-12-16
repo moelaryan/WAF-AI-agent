@@ -5,6 +5,10 @@ ARG PWSH_VERSION=7.6.11
 ARG BICEP_VERSION=0.49.2
 ARG PSRULE_VERSION=2.9.0
 ARG PSRULE_AZURE_VERSION=1.47.0
+# Trivy scans Terraform statically with the checks embedded in this binary. Avoid v0.69.4-v0.69.6 (the
+# March 2026 compromised releases, CVE-2026-33634); the checksum is from the release's checksums.txt.
+ARG TRIVY_VERSION=0.76.2
+ARG TRIVY_SHA256=bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -13,7 +17,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     DOTNET_CLI_TELEMETRY_OPTOUT=1 \
     POWERSHELL_TELEMETRY_OPTOUT=1 \
     WAF_BICEP_PATH=/usr/local/bin/bicep \
-    WAF_PWSH_PATH=/usr/bin/pwsh
+    WAF_PWSH_PATH=/usr/bin/pwsh \
+    WAF_TRIVY_PATH=/usr/local/bin/trivy
 
 # PowerShell and Bicep are .NET apps and need ICU; the package name carries the Debian ICU version.
 RUN apt-get update \
@@ -32,6 +37,11 @@ RUN apt-get update \
         Install-Module PSRule.Rules.Azure -RequiredVersion ${PSRULE_AZURE_VERSION} -Scope AllUsers -Force; \
         Import-Module PSRule.Rules.Azure" \
     && bicep --version \
+    && curl -fsSL -o /tmp/trivy.tar.gz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
+    && echo "${TRIVY_SHA256}  /tmp/trivy.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/trivy.tar.gz -C /usr/local/bin trivy \
+    && chmod 755 /usr/local/bin/trivy \
+    && trivy --version \
     && apt-get purge -y curl && apt-get autoremove -y && rm -rf /var/lib/apt/lists/* /tmp/*
 
 WORKDIR /app

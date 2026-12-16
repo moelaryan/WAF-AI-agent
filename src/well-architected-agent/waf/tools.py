@@ -15,8 +15,11 @@ from pydantic import Field, ValidationError
 
 from .applications import build_index, discover
 from .arm import ArmClient
-from .config import subscription_ids_from_env
-from .iac import IacError, IacReview, analyze, analyzer_available, normalize_files, review_summary, validate_references
+from .config import scan_scope
+from .iac import (
+    IacError, IacReview, analyze, analyzer_available, check_baseline, detect_language, normalize_files, review_summary,
+    validate_references,
+)
 from .models import Pillar, ScanResult
 from .prioritize import application_report, architecture_insights, rank_recommendations
 from .profile import Application, Criticality, Priority, Profile
@@ -25,11 +28,13 @@ from .scanner import run_scan
 from .store import ApiStore, Store, create_store
 from .summary import build_summary, compact, filter_findings, group_findings
 from .themes import theme_for
+from .tracking import Status, TrackingRecord, set_status, status_of, summarize as tracking_summary, visible_findings
 
 PillarName = Literal["Reliability", "Security", "Cost Optimization", "Operational Excellence", "Performance Efficiency"]
 SeverityName = Literal["High", "Medium", "Low"]
 PriorityName = Literal["High", "Medium", "Low", "Off"]
 CriticalityName = Literal["Mission-critical", "Business-critical", "Standard", "Non-production"]
+StatusName = Literal["Open", "In progress", "Fixed", "Accepted risk", "Dismissed"]
 MAX_LIMIT = 50
 
 _scan_lock = asyncio.Lock()
@@ -75,6 +80,19 @@ async def _current_profile() -> Profile:
     return await _store_instance().load_profile()
 
 
+async def _tracking() -> dict[str, TrackingRecord]:
+    return await _store_instance().load_tracking()
+
+
+async def _visible_scan(include_suppressed: bool = False) -> tuple[ScanResult | None, dict[str, TrackingRecord]]:
+    """The latest scan without accepted-risk and dismissed findings, and the tracking records."""
+    scan = await _latest_scan()
+    if scan is None:
+        return None, {}
+    tracking = await _tracking()
+    return visible_findings(scan, tracking, include_suppressed), tracking
+
+
 async def _save(profile: Profile) -> None:
     await _store_instance().save_profile(profile.touch())
 
@@ -97,24 +115,27 @@ def _page(items: list[Any], limit: int, offset: int) -> dict[str, Any]:
 
 @tool(approval_mode="never_require")
 async def run_environment_scan() -> str:
-    """Scan the configured Azure subscriptions against the five Well-Architected pillars.
+    """Scan the selected Azure subscriptions and regions against the five Well-Architected pillars.
 
     Collects Azure Advisor, Microsoft Defender for Cloud, Azure Proactive Resiliency Library checks,
-    custom Well-Architected rules, resource tags, and the last 30 days of cost. Read-only; takes about
-    30-90 seconds. Returns a summary ranked against the user's goal profile.
+    custom Well-Architected rules, 14 days of CPU utilization from Azure Monitor, resource tags, and the
+    last 30 days of cost. Read-only; takes about 30-90 seconds. Updates finding statuses (findings marked
+    Fixed are verified). Returns a summary ranked against the user's goal profile.
     """
     global _latest
+    profile = await _current_profile()
     try:
-        subscriptions = subscription_ids_from_env()
+        subscriptions, regions = scan_scope(profile)
     except ValueError as exc:
         return _dump({"error": str(exc)})
     if not subscriptions:
-        return _dump({"error": "No subscriptions are configured. Set WAF_SUBSCRIPTION_IDS for the agent."})
+        return _dump({"error": "No subscriptions are selected. Choose them on the dashboard's Goals & apps page, or set WAF_SUBSCRIPTION_IDS."})
     async with _scan_lock:
-        result = await run_scan(subscriptions, credential=_credential_instance(), previous=await _latest_scan())
-        await _store_instance().save_scan(result)
+        result = await run_scan(subscriptions, credential=_credential_instance(), previous=await _latest_scan(), regions=regions)
+        await _store_instance().save_scan_and_reconcile(result)
         _latest = result
-    return _dump(build_summary(result, profile=await _current_profile()))
+    scan, tracking = await _visible_scan()
+    return _dump({**build_summary(scan, profile=profile), "tracking": tracking_summary(tracking, result)})
 
 
 @tool(approval_mode="never_require")
@@ -122,10 +143,11 @@ async def get_scan_summary() -> str:
     """Return the most recent scan's overview without rescanning: findings by pillar and severity, top
     recommendations ranked against the goal profile, estimated savings, spend, cost-target progress,
     and collector status."""
-    scan = await _latest_scan()
+    scan, tracking = await _visible_scan()
     if scan is None:
         return _no_scan()
-    return _dump({**build_summary(scan, profile=await _current_profile()), "scan_age": _age(scan)})
+    return _dump({**build_summary(scan, profile=await _current_profile()), "scan_age": _age(scan),
+                  "tracking": tracking_summary(tracking, scan)})
 
 
 @tool(approval_mode="never_require")
@@ -138,12 +160,14 @@ async def list_findings(
     application: Annotated[str | None, Field(description="Name of an application defined in the profile.")] = None,
     search: Annotated[str | None, Field(description="Case-insensitive text to match in titles and resource names.")] = None,
     grouped: Annotated[bool, Field(description="Group matching findings by recommendation across resources.")] = False,
+    include_suppressed: Annotated[bool, Field(description="Include findings marked accepted risk or dismissed.")] = False,
     limit: Annotated[int, Field(description="Maximum items to return (1-50).")] = 20,
     offset: Annotated[int, Field(description="Number of items to skip, for paging.")] = 0,
 ) -> str:
     """List individual resource-level findings from the most recent scan with optional filters,
-    ordered by severity and savings. For goal-ranked recommendations use get_prioritized_recommendations."""
-    scan = await _latest_scan()
+    ordered by severity and savings, each with its tracking status. For goal-ranked recommendations use
+    get_prioritized_recommendations."""
+    scan, tracking = await _visible_scan(include_suppressed)
     if scan is None:
         return _no_scan()
     matches = filter_findings(
@@ -157,7 +181,7 @@ async def list_findings(
             return _dump({"error": f"No application named {application!r}.", "defined": [a.name for a in profile.applications]})
         index = build_index(scan, profile)
         matches = [f for f in matches if app in index.apps_for(f.resource_id, f.resource_group)]
-    items = group_findings(matches) if grouped else [compact(f) for f in matches]
+    items = group_findings(matches) if grouped else [{**compact(f), "status": status_of(tracking, f.id).value} for f in matches]
     return _dump(_page(items, limit, offset))
 
 
@@ -174,10 +198,12 @@ async def get_finding_details(
     if finding is None:
         return _dump({"error": f"Finding {finding_id} not found in scan {scan.scan_id}."})
     related = sum(1 for f in scan.findings if f.source == finding.source and f.rule_id == finding.rule_id) - 1
+    record = (await _tracking()).get(finding.id)
     return _dump({
         **finding.model_dump(mode="json", exclude_none=True),
         "theme": theme_for(finding).name,
         "other_resources_with_same_issue": related,
+        "tracking": record.model_dump(mode="json", exclude={"history"}) if record else {"status": "Open"},
     })
 
 
@@ -252,15 +278,20 @@ async def define_application(
     tag_value: Annotated[str | None, Field(description="Tag value; '*' matches any value.")] = None,
     criticality: Annotated[CriticalityName, Field(description="Business criticality.")] = "Standard",
     description: Annotated[str | None, Field(description="What the application does, for context.")] = None,
+    subscriptions: Annotated[list[str] | None, Field(description="Subscription IDs whose resources all belong to the application.")] = None,
+    regions: Annotated[list[str] | None, Field(description="Only resources in these regions, e.g. eastus2.")] = None,
+    resource_types: Annotated[list[str] | None, Field(description="Only these ARM resource types, e.g. microsoft.web/sites.")] = None,
 ) -> str:
-    """Create or replace an application in the goal profile, scoped by resource groups and/or a tag.
+    """Create or replace an application in the goal profile. Resource groups, a tag, and subscriptions select
+    its resources; regions and resource types narrow them (or, alone, select every matching resource).
     Findings on its resources are ranked by its criticality and reported per application."""
-    if not resource_groups and not tag_key:
-        return _dump({"error": "Provide resource_groups and/or tag_key."})
+    if not (resource_groups or tag_key or subscriptions or regions or resource_types):
+        return _dump({"error": "Provide resource_groups, tag_key, subscriptions, regions, or resource_types."})
     try:
         app = Application(
             name=name.strip(), description=(description or "").strip()[:500], criticality=Criticality(criticality),
             resource_groups=resource_groups or [], tags={tag_key.strip(): (tag_value or "*").strip()} if tag_key else {},
+            subscriptions=subscriptions or [], regions=regions or [], resource_types=resource_types or [],
         )
     except ValidationError as exc:
         return _dump({"error": str(exc)[:500]})
@@ -297,19 +328,22 @@ async def get_prioritized_recommendations(
     application: Annotated[str | None, Field(description="Only findings on this defined application.")] = None,
     theme: Annotated[str | None, Field(description="Only this architecture theme (name or id from get_architecture_insights).")] = None,
     quick_wins_only: Annotated[bool, Field(description="Only high-impact, low-effort recommendations.")] = False,
+    include_suppressed: Annotated[bool, Field(description="Include findings marked accepted risk or dismissed.")] = False,
     limit: Annotated[int, Field(description="Maximum items to return (1-50).")] = 10,
     offset: Annotated[int, Field(description="Number of items to skip, for paging.")] = 0,
 ) -> str:
     """Recommendations grouped across resources and ranked against the goal profile. Each item has a
     score, impact, effort, quick-win flag, the reasons for its rank, affected applications, savings,
-    and cross-pillar trade-offs including conflicts with the user's High-priority goals."""
-    scan = await _latest_scan()
+    cross-pillar trade-offs including conflicts with the user's High-priority goals, and tracking status.
+    Accepted-risk and dismissed findings are excluded unless include_suppressed is true."""
+    scan, tracking = await _visible_scan(include_suppressed)
     if scan is None:
         return _no_scan()
     profile = await _current_profile()
     if application and profile.application(application) is None:
         return _dump({"error": f"No application named {application!r}.", "defined": [a.name for a in profile.applications]})
-    ranked = rank_recommendations(scan, profile, pillar=pillar, application=application, theme=theme, quick_wins_only=quick_wins_only)
+    ranked = rank_recommendations(scan, profile, pillar=pillar, application=application, theme=theme,
+                                  quick_wins_only=quick_wins_only, tracking=tracking)
     return _dump({**_page(ranked, limit, offset), "profile_is_default": profile.is_default()})
 
 
@@ -318,8 +352,8 @@ async def get_application_report(
     application: Annotated[str | None, Field(description="Application name; omit for all defined applications.")] = None,
 ) -> str:
     """Application-level view: footprint, spend, findings by pillar, savings, goal conflicts, and the
-    top recommendations for each defined application."""
-    scan = await _latest_scan()
+    top recommendations for each defined application (accepted-risk and dismissed findings excluded)."""
+    scan, _ = await _visible_scan()
     if scan is None:
         return _no_scan()
     return _dump(application_report(scan, await _current_profile(), application))
@@ -331,7 +365,7 @@ async def get_architecture_insights(
 ) -> str:
     """Architecture-level view: findings grouped into cross-cutting themes (for example zone redundancy,
     network exposure, monitoring) with scope, applications, cost, typical effort, trade-offs, and goal conflicts."""
-    scan = await _latest_scan()
+    scan, _ = await _visible_scan()
     if scan is None:
         return _no_scan()
     return _dump(architecture_insights(scan, await _current_profile())[: max(1, min(limit, 14))])
@@ -352,6 +386,65 @@ async def get_remediation_context(
         return _dump({"error": f"Finding {finding_id} not found in scan {scan.scan_id}."})
     async with ArmClient(_credential_instance()) as arm:
         return _dump(await remediation_context(arm, scan, finding))
+
+
+# Tracking -----------------------------------------------------------------------------------------
+
+
+@tool(approval_mode="never_require")
+async def set_finding_status(
+    status: Annotated[StatusName, Field(description="New status. Accepted risk and Dismissed need a reason.")],
+    finding_ids: Annotated[list[str] | None, Field(description="Finding IDs to update.")] = None,
+    source: Annotated[str | None, Field(description="With rule_id: update every finding of one recommendation (its source).")] = None,
+    rule_id: Annotated[str | None, Field(description="With source: the recommendation's rule_id from get_prioritized_recommendations.")] = None,
+    reason: Annotated[str | None, Field(description="The user's reason or note, in their words.")] = None,
+    review_by: Annotated[str | None, Field(description="Accepted risk only: date to review again, YYYY-MM-DD.")] = None,
+) -> str:
+    """Record the user's decision on findings: In progress, Fixed (the next scan verifies it and marks it
+    Resolved, or reopens it), Accepted risk (with a reason and optional review date), Dismissed (not
+    applicable, with a reason), or Open. Accepted-risk and dismissed findings leave the rankings. Only call
+    this when the user explicitly asks to change a status; it doesn't change anything in Azure."""
+    scan = await _latest_scan()
+    if scan is None:
+        return _no_scan()
+    if finding_ids:
+        wanted = {fid.strip().lower() for fid in finding_ids}
+        findings = [f for f in scan.findings if f.id.lower() in wanted]
+        missing = sorted(wanted - {f.id.lower() for f in findings})
+    elif source and rule_id:
+        findings = [f for f in scan.findings if f.source.value.lower() == source.strip().lower() and (f.rule_id or f.title) == rule_id.strip()]
+        missing = [] if findings else [f"{source}/{rule_id}"]
+    else:
+        return _dump({"error": "Provide finding_ids, or source and rule_id for a whole recommendation."})
+    if not findings:
+        return _dump({"error": "No matching findings in the latest scan.", "not_found": missing})
+    try:
+        review_date = datetime.strptime(review_by, "%Y-%m-%d").date() if review_by else None
+        records = await _tracking()
+        changed = set_status(records, findings, Status(status), reason or "", "agent (on the user's request)", review_date)
+    except ValueError as exc:
+        return _dump({"error": str(exc)})
+    await _store_instance().save_tracking_records(changed)
+    return _dump({"updated": len(changed), "status": status, "finding_ids": [r.finding_id for r in changed][:20],
+                  **({"not_found": missing} if missing else {})})
+
+
+@tool(approval_mode="never_require")
+async def list_tracked_findings(
+    status: Annotated[Literal["Open", "In progress", "Fixed", "Accepted risk", "Dismissed", "Resolved"] | None,
+                      Field(description="Only this status.")] = None,
+    limit: Annotated[int, Field(description="Maximum items to return (1-50).")] = 20,
+    offset: Annotated[int, Field(description="Number of items to skip, for paging.")] = 0,
+) -> str:
+    """Findings with a recorded status (in progress, fixed and awaiting verification, accepted risk,
+    dismissed, resolved, or reopened), newest first, with reasons, review dates, and counts by status."""
+    scan = await _latest_scan()
+    tracking = await _tracking()
+    records = sorted(tracking.values(), key=lambda r: r.updated_at, reverse=True)
+    if status:
+        records = [r for r in records if r.effective_status().value == status]
+    items = [{**r.model_dump(mode="json", exclude={"history"}), "effective_status": r.effective_status().value} for r in records]
+    return _dump({**tracking_summary(tracking, scan), **_page(items, limit, offset)})
 
 
 # Infrastructure as Code review ----------------------------------------------------------------------
@@ -379,15 +472,18 @@ def _iac_view(review: IacReview, profile: Profile, pillar: str | None, limit: in
 
 @tool(approval_mode="never_require")
 async def review_iac(
-    files: Annotated[dict[str, str], Field(description="Map of relative file path to file content, e.g. {'main.bicep': '...', 'modules/sql.bicep': '...'}. Bicep, .bicepparam, and ARM JSON only.")],
-    baseline: Annotated[BaselineName, Field(description="Rule set: Azure.Default (all pillars) or a single-pillar baseline.")] = "Azure.Default",
+    files: Annotated[dict[str, str], Field(description="Map of relative file path to file content, e.g. {'main.bicep': '...', 'modules/sql.bicep': '...'} or {'main.tf': '...', 'modules/net/main.tf': '...', 'terraform.tfvars': '...'}. Bicep, .bicepparam, and ARM JSON, or Terraform .tf and .tfvars (not both).")],
+    baseline: Annotated[BaselineName, Field(description="Rule set: Azure.Default (all pillars, or all Trivy checks for Terraform) or a single-pillar baseline. Azure.MCSB.v1 is Bicep/ARM only.")] = "Azure.Default",
     name: Annotated[str, Field(description="Short name for the review.")] = "chat",
 ) -> str:
-    """Review Bicep or ARM templates before deployment with PSRule for Azure (rules mapped to the
-    Well-Architected pillars). Takes about 30-90 seconds. Returns failed rules ranked against the goal
-    profile, with affected resources and the parameters that got placeholder values."""
+    """Review IaC before deployment: Bicep or ARM templates with PSRule for Azure, or Terraform with Trivy's
+    Azure checks (static, no init or plan), mapped to the Well-Architected pillars. Takes about 30-90 seconds.
+    Returns failed checks ranked against the goal profile, with affected resources, files and lines, and the
+    parameters or variables that had no values."""
     try:
         files = normalize_files(files)
+        language = detect_language(files)
+        check_baseline(language, baseline)
         validate_references(files)
     except IacError as exc:
         return _dump({"error": str(exc)})
@@ -407,11 +503,12 @@ async def review_iac(
         if not status or status.get("status") == "running":
             return _dump({"review_id": review_id, "status": "running", "note": "Still running; call get_iac_review later."})
         review = await store.load_iac_review(review_id)
-    elif analyzer_available()[0]:
+    elif analyzer_available(language)[0]:
         review = await asyncio.to_thread(analyze, files, name[:80], baseline)
         await store.save_iac_review(review)
     else:
-        return _dump({"error": "IaC review runs in the dashboard (it needs the Bicep CLI and PSRule for Azure), and WAF_STORE_URL isn't set."})
+        tooling = "Trivy" if language == "terraform" else "the Bicep CLI and PSRule for Azure"
+        return _dump({"error": f"IaC review runs in the dashboard (it needs {tooling}), and WAF_STORE_URL isn't set."})
     if review is None:
         return _dump({"error": "The review finished but couldn't be loaded."})
     if review.status != "completed":
@@ -432,7 +529,7 @@ async def get_iac_review(
     limit: Annotated[int, Field(description="Maximum rules to return (1-50).")] = 15,
     offset: Annotated[int, Field(description="Number of rules to skip, for paging.")] = 0,
 ) -> str:
-    """Results of an IaC review: failed PSRule rules grouped across resources and ranked against the goal
+    """Results of an IaC review: failed checks (PSRule for Azure for Bicep and ARM, Trivy for Terraform) grouped across resources and ranked against the goal
     profile (with reasons, affected resources, template and module), files, entry points, placeholder
     parameters, compile errors, and trade-offs."""
     try:
@@ -486,6 +583,8 @@ TOOLS = [
     discover_applications,
     define_application,
     remove_application,
+    set_finding_status,
+    list_tracked_findings,
     review_iac,
     list_iac_reviews,
     get_iac_review,

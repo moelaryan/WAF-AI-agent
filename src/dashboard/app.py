@@ -21,15 +21,21 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 from starlette.middleware.base import BaseHTTPMiddleware
 
+from waf.access import check_access, scope_report
 from waf.applications import build_index, discover
-from waf.config import subscription_ids_from_env
+from waf.arm import ArmClient
+from waf.config import scan_scope
 from waf.iac import (
     BASELINES,
     MAX_UPLOAD_BYTES,
+    TERRAFORM_BASELINES,
     IacError,
     IacReview,
     analyze,
     analyzer_available,
+    analyzer_status,
+    check_baseline,
+    detect_language,
     extract_files,
     new_review_id,
     normalize_files,
@@ -38,11 +44,12 @@ from waf.iac import (
 )
 from waf.models import ScanResult
 from waf.prioritize import application_report, architecture_insights, build_groups, rank_recommendations, score_group
-from waf.profile import Profile
+from waf.profile import Profile, ScanScope
 from waf.scanner import run_scan
 from waf.store import Store, create_store
 from waf.summary import build_summary, compact
 from waf.themes import theme_for
+from waf.tracking import Status, TrackingRecord, set_status, status_of, summarize as tracking_summary, visible_findings
 
 from agent_client import AgentClient, AgentError
 from render import IAC_SECTION_KEYS, split_sections, to_html
@@ -66,11 +73,12 @@ each file you cite. Answer with exactly these level-2 sections, in this order, a
 ## Top risks
 ## Recommended changes
 ## Trade-offs and gaps
-Under Summary, describe the architecture the templates deploy and the overall posture by pillar against the
-user's goals. Under Top risks, rank the five most important issues, citing rule names, resources, and files.
-Under Recommended changes, show minimal Bicep edits to the uploaded files for those risks, each with its file
-path. Under Trade-offs and gaps, cover cross-pillar trade-offs, placeholder parameters, and what PSRule can't
-check (for example traffic, data, and application code)."""
+Under Summary, describe the architecture the files deploy and the overall posture by pillar against the
+user's goals. Under Top risks, rank the five most important issues, citing rule or check IDs, resources, and
+files with line numbers. Under Recommended changes, show minimal edits to the uploaded files in their own
+language (Bicep or Terraform) for those risks, each with its file path. Under Trade-offs and gaps, cover
+cross-pillar trade-offs, placeholder parameters or unset variables, and what the rule engine (PSRule for
+Bicep and ARM, Trivy for Terraform) can't check (for example traffic, data, and application code)."""
 SAMPLE_DIR = Path(__file__).resolve().parent / "samples" / "contoso-web"
 
 
@@ -157,6 +165,17 @@ async def require_scan() -> ScanResult:
     return scan
 
 
+async def visible_scan(include_suppressed: bool = False) -> tuple[ScanResult, dict[str, TrackingRecord]]:
+    """The latest scan without accepted-risk and dismissed findings, and the tracking records."""
+    scan = await require_scan()
+    tracking = await state.store.load_tracking()
+    return visible_findings(scan, tracking, include_suppressed), tracking
+
+
+def principals() -> dict[str, str]:
+    return {"dashboard": os.environ.get("WAF_DASHBOARD_PRINCIPAL_ID", ""), "agent": os.environ.get("WAF_AGENT_PRINCIPAL_ID", "")}
+
+
 def require_agent() -> AgentClient:
     if state.agent is None:
         raise HTTPException(503, "The agent endpoint isn't configured (WAF_AGENT_ENDPOINT).")
@@ -187,20 +206,25 @@ async def summary() -> dict[str, Any]:
     result: dict[str, Any] = {"scan_status": state.scan_status, "history": history}
     if scan is not None:
         profile = await state.store.load_profile()
-        result["summary"] = build_summary(scan, top_n=5, profile=profile)
+        tracking = await state.store.load_tracking()
+        result["summary"] = build_summary(visible_findings(scan, tracking), top_n=5, profile=profile)
         result["summary"]["completed_at"] = scan.completed_at.isoformat()
+        result["summary"]["regions"] = scan.regions
+        result["tracking"] = tracking_summary(tracking, scan)
     return result
 
 
 @app.get("/api/recommendations")
 async def recommendations(
-    pillar: str | None = None, application: str | None = None, theme: str | None = None, quick_wins: bool = False
+    pillar: str | None = None, application: str | None = None, theme: str | None = None, quick_wins: bool = False,
+    include_suppressed: bool = False,
 ) -> dict[str, Any]:
-    scan = await require_scan()
+    scan, tracking = await visible_scan(include_suppressed)
     profile = await state.store.load_profile()
     items = rank_recommendations(scan, profile, pillar=pillar or None, application=application or None,
-                                 theme=theme or None, quick_wins_only=quick_wins)
-    return {"items": items, "scan_id": scan.scan_id}
+                                 theme=theme or None, quick_wins_only=quick_wins, tracking=tracking)
+    hidden = len((await require_scan()).findings) - len(scan.findings)
+    return {"items": items, "scan_id": scan.scan_id, "hidden_findings": hidden}
 
 
 @app.get("/api/recommendations/detail")
@@ -211,11 +235,14 @@ async def recommendation_detail(source: str, rule_id: str) -> dict[str, Any]:
     group = next((g for g in build_groups(scan, index) if g.key == (source, rule_id)), None)
     if group is None:
         raise HTTPException(404, "Recommendation not found in the latest scan.")
-    item = score_group(group, scan, profile) or {}
+    tracking = await state.store.load_tracking()
+    item = score_group(group, scan, profile, tracking) or {}
     first = group.findings[0]
     findings = [
         {**compact(f), "applications": [a.name for a in index.apps_for(f.resource_id, f.resource_group)],
-         "monthly_cost": f.monthly_cost, "resource_id": f.resource_id}
+         "monthly_cost": f.monthly_cost, "resource_id": f.resource_id, "location": f.location,
+         "status": status_of(tracking, f.id).value,
+         "tracking": tracking[f.id].model_dump(mode="json") if f.id in tracking else None}
         for f in group.findings
     ]
     return {
@@ -233,18 +260,20 @@ async def finding_detail(finding_id: str) -> dict[str, Any]:
     finding = next((f for f in scan.findings if f.id.lower() == finding_id.lower()), None)
     if finding is None:
         raise HTTPException(404, "Finding not found in the latest scan.")
-    return {**finding.model_dump(mode="json", exclude_none=True), "theme": theme_for(finding).name}
+    record = (await state.store.load_tracking()).get(finding.id)
+    return {**finding.model_dump(mode="json", exclude_none=True), "theme": theme_for(finding).name,
+            "tracking": record.model_dump(mode="json") if record else {"status": "Open"}}
 
 
 @app.get("/api/applications")
 async def applications() -> dict[str, Any]:
-    scan = await require_scan()
+    scan, _ = await visible_scan()
     return application_report(scan, await state.store.load_profile())
 
 
 @app.get("/api/architecture")
 async def architecture() -> list[dict[str, Any]]:
-    scan = await require_scan()
+    scan, _ = await visible_scan()
     return architecture_insights(scan, await state.store.load_profile())
 
 
@@ -255,12 +284,18 @@ async def get_profile() -> dict[str, Any]:
     return {
         "profile": profile.model_dump(mode="json"),
         "resource_groups": sorted(scan.resource_groups) if scan else [],
+        "resource_types": sorted(scan.resource_types) if scan else [],
+        "regions": sorted(scan.region_counts) if scan else [],
+        "subscriptions": scan.subscription_ids if scan else [],
         "candidates": discover(scan, profile) if scan else None,
     }
 
 
 @app.put("/api/profile")
 async def put_profile(payload: dict[str, Any]) -> dict[str, Any]:
+    if "scope" not in payload:
+        # The goals form doesn't edit the scan scope; keep the saved one.
+        payload = {**payload, "scope": (await state.store.load_profile()).scope.model_dump(mode="json")}
     try:
         profile = Profile.model_validate(payload).touch()
     except ValidationError as exc:
@@ -272,10 +307,10 @@ async def put_profile(payload: dict[str, Any]) -> dict[str, Any]:
     return {"profile": profile.model_dump(mode="json")}
 
 
-async def _scan(subscriptions: list[str]) -> None:
+async def _scan(subscriptions: list[str], regions: list[str]) -> None:
     try:
-        result = await run_scan(subscriptions, credential=_credential(), previous=await latest_scan())
-        await state.store.save_scan(result)
+        result = await run_scan(subscriptions, credential=_credential(), previous=await latest_scan(), regions=regions)
+        await state.store.save_scan_and_reconcile(result)
         state.latest = result
         state.scan_status = {"running": False, "scan_id": result.scan_id, "finished_at": result.completed_at.isoformat(),
                              "collectors": [s.model_dump(exclude_none=True) for s in result.collectors]}
@@ -289,14 +324,114 @@ async def start_scan() -> dict[str, Any]:
     if state.scan_status.get("running"):
         return state.scan_status
     try:
-        subscriptions = subscription_ids_from_env()
+        subscriptions, regions = scan_scope(await state.store.load_profile())
     except ValueError as exc:
         raise HTTPException(500, str(exc)) from exc
     if not subscriptions:
-        raise HTTPException(500, "WAF_SUBSCRIPTION_IDS isn't configured.")
-    state.scan_status = {"running": True, "started_at": datetime.now(timezone.utc).isoformat()}
-    state.scan_task = asyncio.create_task(_scan(subscriptions))
+        raise HTTPException(400, "No subscriptions are selected. Choose them under Scan scope on Goals & apps, or set WAF_SUBSCRIPTION_IDS.")
+    state.scan_status = {"running": True, "started_at": datetime.now(timezone.utc).isoformat(),
+                         "subscriptions": len(subscriptions), "regions": regions}
+    state.scan_task = asyncio.create_task(_scan(subscriptions, regions))
     return state.scan_status
+
+
+# ---------- Scan scope: subscriptions and regions ----------
+
+
+@app.get("/api/scope")
+async def get_scope() -> dict[str, Any]:
+    profile = await state.store.load_profile()
+    try:
+        effective, regions = scan_scope(profile)
+    except ValueError as exc:
+        raise HTTPException(500, str(exc)) from exc
+    try:
+        async with ArmClient(_credential()) as arm:
+            report = await scope_report(arm, [s.lower() for s in effective], principals())
+    except Exception as exc:
+        logger.exception("scope check failed")
+        raise HTTPException(502, f"Couldn't list subscriptions with the dashboard's identity: {str(exc)[:300]}") from exc
+    scan = await latest_scan()
+    return {
+        **report,
+        "using_default": not profile.scope.subscription_ids,
+        "regions": regions,
+        "available_regions": [{"region": r, "resources": n} for r, n in sorted((scan.region_counts if scan else {}).items(), key=lambda x: -x[1])],
+        "principals": principals(),
+    }
+
+
+class SubscriptionCheck(BaseModel):
+    subscription_id: str = Field(pattern=r"^[0-9a-fA-F-]{36}$")
+
+
+@app.post("/api/scope/check")
+async def check_scope(body: SubscriptionCheck) -> dict[str, Any]:
+    try:
+        async with ArmClient(_credential()) as arm:
+            return await check_access(arm, body.subscription_id.lower(), principals())
+    except Exception as exc:
+        logger.exception("access check failed")
+        raise HTTPException(502, f"Couldn't check access with the dashboard's identity: {str(exc)[:300]}") from exc
+
+
+@app.put("/api/scope")
+async def put_scope(body: dict[str, Any]) -> dict[str, Any]:
+    try:
+        scope = ScanScope.model_validate(body)
+    except ValidationError as exc:
+        raise HTTPException(422, exc.errors(include_url=False, include_context=False)) from exc
+    profile = (await state.store.load_profile()).model_copy(deep=True)
+    profile.scope = scope
+    await state.store.save_profile(profile.touch())
+    return {"scope": scope.model_dump(mode="json")}
+
+
+# ---------- Tracking: finding status ----------
+
+
+class StatusChange(BaseModel):
+    status: Status
+    finding_ids: list[str] = Field(default_factory=list, max_length=2000)
+    source: str | None = Field(default=None, max_length=100)
+    rule_id: str | None = Field(default=None, max_length=300)
+    note: str = Field(default="", max_length=500)
+    review_by: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+
+
+@app.get("/api/tracking")
+async def list_tracking(status: str | None = None) -> dict[str, Any]:
+    tracking = await state.store.load_tracking()
+    records = sorted(tracking.values(), key=lambda r: r.updated_at, reverse=True)
+    if status:
+        records = [r for r in records if r.effective_status().value == status]
+    return {
+        **tracking_summary(tracking, await latest_scan()),
+        "items": [{**r.model_dump(mode="json"), "effective_status": r.effective_status().value} for r in records[:500]],
+    }
+
+
+@app.put("/api/tracking")
+async def put_tracking(body: StatusChange, request: Request) -> dict[str, Any]:
+    scan = await require_scan()
+    if body.finding_ids:
+        wanted = {fid.lower() for fid in body.finding_ids}
+        findings = [f for f in scan.findings if f.id.lower() in wanted]
+    elif body.source and body.rule_id:
+        findings = [f for f in scan.findings if f.source.value == body.source and (f.rule_id or f.title) == body.rule_id]
+    else:
+        raise HTTPException(422, "Provide finding_ids, or source and rule_id.")
+    if not findings:
+        raise HTTPException(404, "No matching findings in the latest scan.")
+    tracking = await state.store.load_tracking()
+    review_by = datetime.strptime(body.review_by, "%Y-%m-%d").date() if body.review_by else None
+    who = request.headers.get("x-ms-client-principal-name") or "dashboard user"
+    try:
+        changed = set_status(tracking, findings, body.status, body.note, who, review_by)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    await state.store.save_tracking_records(changed)
+    return {"updated": len(changed), "status": body.status.value}
 
 
 @app.get("/api/scan/status")
@@ -401,9 +536,12 @@ async def _run_iac_review(review_id: str, files: dict[str, str], name: str, base
 
 
 def _start_iac_review(files: dict[str, str], name: str, baseline: str) -> dict[str, Any]:
-    if baseline not in BASELINES:
-        raise HTTPException(422, f"Unknown rule set. Use one of: {', '.join(BASELINES)}.")
-    available, reason = analyzer_available()
+    try:
+        language = detect_language(files)
+        check_baseline(language, baseline)
+    except IacError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    available, reason = analyzer_available(language)
     if not available:
         raise HTTPException(503, reason)
     try:
@@ -411,7 +549,7 @@ def _start_iac_review(files: dict[str, str], name: str, baseline: str) -> dict[s
     except IacError as exc:
         raise HTTPException(422, str(exc)) from exc
     review_id = new_review_id()
-    state.iac_status[review_id] = {"status": "running", "name": name, "baseline": baseline,
+    state.iac_status[review_id] = {"status": "running", "name": name, "baseline": baseline, "language": language,
                                    "created_at": datetime.now(timezone.utc).isoformat()}
     state.iac_tasks[review_id] = asyncio.create_task(_run_iac_review(review_id, files, name[:80], baseline))
     return {"review_id": review_id, "status": "running"}
@@ -443,8 +581,15 @@ async def inline_iac_review(body: InlineReview) -> dict[str, Any]:
     return _start_iac_review(files, body.name, body.baseline)
 
 
+TERRAFORM_SAMPLE_DIR = SAMPLE_DIR.parent / "contoso-tf"
+
+
 @app.post("/api/iac/reviews/sample", status_code=202)
-async def sample_iac_review(baseline: str = "Azure.Default") -> dict[str, Any]:
+async def sample_iac_review(baseline: str = "Azure.Default", language: str = "bicep") -> dict[str, Any]:
+    if language == "terraform":
+        files = {p.relative_to(TERRAFORM_SAMPLE_DIR).as_posix(): p.read_text(encoding="utf-8")
+                 for p in TERRAFORM_SAMPLE_DIR.rglob("*.tf")}
+        return _start_iac_review(files, "contoso-tf (sample)", baseline)
     files = {p.relative_to(SAMPLE_DIR).as_posix(): p.read_text(encoding="utf-8") for p in SAMPLE_DIR.rglob("*.bicep")}
     return _start_iac_review(files, "contoso-web (sample)", baseline)
 
@@ -456,7 +601,8 @@ async def list_iac_reviews() -> dict[str, Any]:
     stored_ids = {entry["review_id"] for entry in stored}
     running = [{"review_id": review_id, **status} for review_id, status in state.iac_status.items()
                if status.get("status") == "running" and review_id not in stored_ids]
-    return {"reviews": running + stored, "baselines": BASELINES, "available": available, "unavailable_reason": reason or None}
+    return {"reviews": running + stored, "baselines": BASELINES, "terraform_baselines": TERRAFORM_BASELINES,
+            "languages": analyzer_status(), "available": available, "unavailable_reason": reason or None}
 
 
 async def _load_review(review_id: str) -> IacReview:
@@ -558,6 +704,23 @@ def require_store_principal(request: Request) -> None:
 
 def _json(body: str) -> Response:
     return Response(body, media_type="application/json")
+
+
+@app.get("/api/store/tracking")
+async def store_get_tracking(request: Request) -> dict[str, Any]:
+    require_store_principal(request)
+    return await state.store.list_tracking()
+
+
+@app.put("/api/store/tracking")
+async def store_put_tracking(request: Request) -> dict[str, Any]:
+    require_store_principal(request)
+    try:
+        records = [TrackingRecord.model_validate(item) for item in await request.json()]
+    except (ValidationError, ValueError, TypeError) as exc:
+        raise HTTPException(422, "Invalid tracking records.") from exc
+    await state.store.save_tracking_records(records)
+    return {"saved": len(records)}
 
 
 @app.get("/api/store/latest")

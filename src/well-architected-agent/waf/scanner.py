@@ -13,8 +13,8 @@ from typing import Any, TypeVar
 from azure.core.credentials import TokenCredential
 
 from .arm import ArmClient
-from .collectors import CollectorOutput, ScanContext, advisor, aprl, cost, defender, rules
-from .collectors.inventory import Inventory, collect_inventory
+from .collectors import CollectorOutput, ScanContext, advisor, aprl, cost, defender, metrics, rules
+from .collectors.inventory import Inventory, collect_inventory, in_regions
 from .dedupe import find_duplicate
 from .models import PILLAR_ORDER, SEVERITY_RANK, CollectorStatus, Finding, ScanResult, Source
 
@@ -27,6 +27,7 @@ FINDING_COLLECTORS: dict[str, Callable[[ArmClient, ScanContext], Awaitable[Colle
     "Microsoft Defender for Cloud": defender.collect,
     "Azure Proactive Resiliency Library": aprl.collect,
     "WAF agent rules": rules.collect,
+    "Azure Monitor metrics": metrics.collect,
 }
 
 
@@ -48,11 +49,20 @@ def sort_key(finding: Finding) -> tuple[Any, ...]:
     return (-SEVERITY_RANK[finding.severity], -(finding.monthly_savings or 0), PILLAR_ORDER.index(finding.pillar), finding.title)
 
 
-def merge_findings(outputs: list[CollectorOutput], cost_by_resource: dict[str, float], currency: str | None) -> list[Finding]:
+def merge_findings(
+    outputs: list[CollectorOutput],
+    cost_by_resource: dict[str, float],
+    currency: str | None,
+    locations: dict[str, str] | None = None,
+    regions: set[str] | None = None,
+) -> list[Finding]:
+    locations, regions = locations or {}, regions or set()
     findings: dict[str, Finding] = {}
     for output in outputs:
         for finding in output.findings:
-            findings.setdefault(finding.id, finding)
+            finding.location = finding.location or locations.get(finding.resource_id.lower(), "")
+            if in_regions(finding.location, regions):
+                findings.setdefault(finding.id, finding)
 
     advisor_by_resource: dict[str, list[Finding]] = defaultdict(list)
     for finding in findings.values():
@@ -64,6 +74,11 @@ def merge_findings(outputs: list[CollectorOutput], cost_by_resource: dict[str, f
         same_resource = advisor_by_resource.get(finding.resource_id.lower(), [])
         # Custom rules only fill gaps, so any Advisor finding on the same resource and pillar wins.
         if finding.source == Source.RULES and any(a.pillar == finding.pillar for a in same_resource):
+            continue
+        # Utilization backs up Advisor's rightsizing on the same resource rather than repeating it.
+        if finding.source == Source.METRICS and (primary := next((a for a in same_resource if a.pillar == finding.pillar), None)):
+            primary.evidence["utilization"] = finding.evidence.get("utilization")
+            primary.evidence.setdefault("also_reported_by", []).append(f"{finding.source.value} {finding.rule_id}")
             continue
         if finding.source == Source.APRL and (primary := find_duplicate(finding, same_resource)):
             primary.evidence.setdefault("also_reported_by", []).append(f"{finding.source.value} {finding.rule_id}")
@@ -78,6 +93,9 @@ def merge_findings(outputs: list[CollectorOutput], cost_by_resource: dict[str, f
         rule = rules.RULES_BY_ID.get(finding.rule_id) if finding.source == Source.RULES else None
         if rule and rule.savings_is_resource_cost and finding.monthly_savings is None and resource_cost > 0:
             finding.monthly_savings = round(resource_cost, 2)
+        ratio = finding.evidence.get("savings_ratio") if finding.source == Source.METRICS else None
+        if ratio and finding.monthly_savings is None and resource_cost > 0:
+            finding.monthly_savings = round(resource_cost * float(ratio), 2)
         if finding.currency is None and currency:
             finding.currency = currency
     return sorted(merged, key=sort_key)
@@ -97,9 +115,12 @@ async def run_scan(
     credential: TokenCredential | None = None,
     arm: ArmClient | None = None,
     previous: ScanResult | None = None,
+    regions: list[str] | None = None,
 ) -> ScanResult:
+    """Scan the subscriptions; when regions are given, keep only resources in them (plus global ones)."""
     if not subscription_ids:
         raise ValueError("No subscription IDs configured to scan.")
+    region_set = {r.strip().lower() for r in regions or [] if r.strip()}
     started_at = datetime.now(timezone.utc)
     owns_client = arm is None
     if arm is None:
@@ -110,7 +131,8 @@ async def run_scan(
         arm = ArmClient(credential)
     try:
         inventory_status, inventory = await _timed("Resource inventory", lambda: collect_inventory(arm, subscription_ids))
-        inventory = inventory or Inventory()
+        full_inventory = inventory or Inventory()
+        inventory = full_inventory.filtered(region_set)
         context = ScanContext(subscription_ids=subscription_ids, resource_types=inventory.resource_types)
         results = await asyncio.gather(
             *(_timed(name, lambda c=collect: c(arm, context)) for name, collect in FINDING_COLLECTORS.items()),
@@ -127,22 +149,32 @@ async def run_scan(
     elif (cost_data := reusable_cost(previous, subscription_ids, started_at)) is not None:
         age = int((started_at - previous.completed_at).total_seconds() // 60)
         cost_status.notes = f"Reused cost data from {previous.scan_id} ({age} minutes old) because the query failed."
+    costs = {
+        rid: c for rid, c in (cost_data.by_resource if cost_data else {}).items()
+        if rid and c >= 0.01 and in_regions(inventory.locations.get(rid, ""), region_set)
+    }
     findings = merge_findings(
-        outputs,
-        cost_data.by_resource if cost_data else {},
-        cost_data.summary.currency if cost_data else None,
+        outputs, costs, cost_data.summary.currency if cost_data else None, inventory.locations, region_set
     )
+    if region_set and cost_data is not None:
+        cost_status.notes += " Spend totals cover whole subscriptions; per-resource costs are limited to the selected regions."
+    # Keep regions only for resources the scan reports on, so stored scans stay small.
+    located = {f.resource_id.lower() for f in findings} | set(costs) | set(inventory.tags)
     completed_at = datetime.now(timezone.utc)
     return ScanResult(
         scan_id=f"scan-{completed_at:%Y%m%d-%H%M%S}",
         started_at=started_at,
         completed_at=completed_at,
         subscription_ids=subscription_ids,
+        regions=sorted(region_set),
         resource_count=sum(inventory.resource_types.values()),
         resource_types=inventory.resource_types,
         resource_groups=inventory.resource_groups,
+        region_counts=full_inventory.region_counts(),
+        resource_inventory=inventory.counts,
         resource_tags=inventory.tags,
-        resource_costs={rid: round(c, 2) for rid, c in (cost_data.by_resource if cost_data else {}).items() if rid and c >= 0.01},
+        resource_costs={rid: round(c, 2) for rid, c in costs.items()},
+        resource_locations={rid: loc for rid, loc in inventory.locations.items() if rid in located and loc},
         findings=findings,
         collectors=[inventory_status, *(status for status, _ in finding_results), cost_status],
         cost=cost_data.summary if cost_data else None,

@@ -1,4 +1,4 @@
-// Read-only scanning roles for the dashboard identity on one subscription.
+// Read-only scanning roles for one identity (dashboard or hosted agent) on one subscription.
 targetScope = 'subscription'
 
 param principalId string

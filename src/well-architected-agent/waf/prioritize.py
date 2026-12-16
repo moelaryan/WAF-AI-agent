@@ -12,6 +12,7 @@ from .applications import AppIndex, application_footprint, build_index
 from .models import PILLAR_ORDER, SEVERITY_RANK, Finding, Pillar, ScanResult, Source
 from .profile import CRITICALITY_WEIGHT, PRIORITY_WEIGHT, Application, Priority, Profile
 from .themes import THEMES_BY_ID, Theme, effects_for, effort_for, theme_for
+from .tracking import TrackingRecord, status_of
 
 EFFORT_FACTOR = {"Low": 1.2, "Medium": 1.0, "High": 0.8}
 SUPPORTS_HIGH_GOAL = 1.1
@@ -75,7 +76,12 @@ def _goal_alignment(effects: dict[Pillar, int], primary: Pillar, profile: Profil
     return factor, supports, conflicts
 
 
-def score_group(group: Group, scan: ScanResult, profile: Profile) -> dict[str, Any] | None:
+def status_summary(findings: list[Finding], tracking: dict[str, TrackingRecord]) -> dict[str, Any]:
+    counts = Counter(status_of(tracking, f.id).value for f in findings)
+    return {"status": next(iter(counts)) if len(counts) == 1 else "Mixed", "status_counts": dict(counts)}
+
+
+def score_group(group: Group, scan: ScanResult, profile: Profile, tracking: dict[str, TrackingRecord] | None = None) -> dict[str, Any] | None:
     first = group.findings[0]
     goal = profile.goal(first.pillar)
     goal_weight = PRIORITY_WEIGHT[goal.priority]
@@ -137,6 +143,8 @@ def score_group(group: Group, scan: ScanResult, profile: Profile) -> dict[str, A
         item["monthly_savings"] = savings
     if cost := _resource_cost(scan, group.findings):
         item["affected_resources_monthly_cost"] = cost
+    if tracking is not None:
+        item.update(status_summary(group.findings, tracking))
     return item
 
 
@@ -168,6 +176,7 @@ def rank_recommendations(
     theme: str | None = None,
     quick_wins_only: bool = False,
     index: AppIndex | None = None,
+    tracking: dict[str, TrackingRecord] | None = None,
 ) -> list[dict[str, Any]]:
     index = index or build_index(scan, profile)
     findings = scan.findings
@@ -178,7 +187,7 @@ def rank_recommendations(
         findings = [f for f in findings if app and app in index.apps_for(f.resource_id, f.resource_group)]
     if theme:
         findings = [f for f in findings if theme.lower() in (theme_for(f).id, theme_for(f).name.lower())]
-    ranked = [item for group in build_groups(scan, index, findings) if (item := score_group(group, scan, profile))]
+    ranked = [item for group in build_groups(scan, index, findings) if (item := score_group(group, scan, profile, tracking))]
     if quick_wins_only:
         ranked = [item for item in ranked if item["quick_win"]]
     ranked.sort(key=lambda item: (-item["score"], -item.get("monthly_savings", 0), item["recommendation"]))

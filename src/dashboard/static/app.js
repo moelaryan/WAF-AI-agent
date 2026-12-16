@@ -162,7 +162,7 @@ async function renderOverview() {
     kpi("Resources scanned", s.resources_scanned, `${s.resource_types_scanned} resource types`),
     kpi("Findings", s.total_findings, `${totals} high severity`),
     kpi("Spend, last 30 days", s.spend_last_30_days ? money(s.spend_last_30_days.amount) : "—", "Azure Cost Management"),
-    kpi("Estimated savings", `${money(s.estimated_monthly_savings.amount)}/mo`, "Advisor estimates and idle resources"),
+    kpi("Estimated savings", `${money(s.estimated_monthly_savings.amount)}/mo`, "Advisor, utilization, and idle resources"),
     costTargetKpi(s.cost_target));
 
   const pillarPanel = h("div", { class: "panel bars" }, h("div", { class: "spread" }, h("h2", {}, "Findings by pillar"),
@@ -200,11 +200,20 @@ async function renderOverview() {
     h("table", {}, h("tbody", {}, s.collectors.map((c) => h("tr", {},
       h("td", {}, c.ok ? "✅" : "⚠️"), h("td", {}, c.name), h("td", { class: "small muted" }, c.error || c.notes || `${c.findings} findings`), h("td", { class: "small muted" }, `${c.duration_s}s`))))));
 
+  const tracked = (data.tracking && data.tracking.by_status) || {};
+  const trackingNote = Object.keys(tracked).length ? h("div", { class: "callout info section" },
+    ["In progress", "Fixed", "Accepted risk", "Dismissed", "Resolved"].filter((st) => tracked[st]).map((st) => `${tracked[st]} ${st.toLowerCase()}`).join(" · "),
+    data.tracking.resolved_in_latest_scan ? ` · ${data.tracking.resolved_in_latest_scan} resolved in the latest scan` : "",
+    data.tracking.review_due.length ? ` · ${data.tracking.review_due.length} accepted risks due for review` : "",
+    " ", h("a", { href: "#/tracking" }, "View tracking")) : null;
+  const scope = `Scan of ${s.subscriptions.length} subscription${s.subscriptions.length === 1 ? "" : "s"}`
+    + (s.regions && s.regions.length ? ` in ${s.regions.join(", ")}` : "") + ", ranked against your goals.";
+
   setView(
-    h("div", { class: "spread" }, h("div", {}, h("h1", {}, "Overview"), h("p", { class: "muted" },
-      `Scan of ${s.subscriptions.length} subscription${s.subscriptions.length === 1 ? "" : "s"}, ranked against your goals.`))),
+    h("div", { class: "spread" }, h("div", {}, h("h1", {}, "Overview"), h("p", { class: "muted" }, scope))),
     s.profile && s.profile.is_default ? h("div", { class: "callout info section" }, "You're using default goals. ",
       h("a", { href: "#/profile" }, "Set your goals and applications"), " to tailor priorities.") : null,
+    trackingNote,
     h("div", { class: "section" }, kpis),
     h("div", { class: "grid two section" }, top, pillarPanel),
     h("div", { class: "grid two section" }, historyPanel, collectors));
@@ -227,7 +236,9 @@ function costTargetKpi(target) {
 
 // ---------- recommendations ----------
 
-const filters = { pillar: "", application: "", theme: "", quick_wins: false };
+const filters = { pillar: "", application: "", theme: "", quick_wins: false, include_suppressed: false };
+const STATUSES = ["In progress", "Fixed", "Accepted risk", "Dismissed", "Open"];
+const statusBadge = (status) => (!status || status === "Open") ? null : h("span", { class: `badge status ${slug(status)}` }, status);
 
 async function renderRecommendations() {
   const params = new URLSearchParams();
@@ -243,7 +254,8 @@ async function renderRecommendations() {
     select("pillar", "Pillar", PILLARS.map((p) => [p, p])),
     select("application", "Application", profile.profile.applications.map((a) => [a.name, a.name])),
     select("theme", "Theme", themes.map((t) => [t.theme_id, t.theme])),
-    h("label", { class: "row" }, h("input", { type: "checkbox", checked: filters.quick_wins, onchange: (e) => { filters.quick_wins = e.target.checked; route(); } }), "Quick wins only"));
+    h("label", { class: "row" }, h("input", { type: "checkbox", checked: filters.quick_wins, onchange: (e) => { filters.quick_wins = e.target.checked; route(); } }), "Quick wins only"),
+    h("label", { class: "row" }, h("input", { type: "checkbox", checked: filters.include_suppressed, onchange: (e) => { filters.include_suppressed = e.target.checked; route(); } }), "Show accepted and dismissed"));
 
   const rows = data.items.map((item, i) => h("tr", {
     class: "clickable", tabindex: 0,
@@ -251,7 +263,7 @@ async function renderRecommendations() {
     onkeydown: (e) => e.key === "Enter" && (location.hash = recommendationLink(item)),
   },
     h("td", { class: "muted" }, i + 1),
-    h("td", {}, h("div", {}, item.recommendation), h("div", { class: "small muted" }, item.theme)),
+    h("td", {}, h("div", {}, item.recommendation), h("div", { class: "row small muted" }, item.theme, statusBadge(item.status))),
     h("td", {}, pillarBadge(item.pillar)),
     h("td", {}, severityBadge(item.severity)),
     h("td", {}, h("strong", {}, item.score)),
@@ -264,7 +276,8 @@ async function renderRecommendations() {
 
   setView(
     h("h1", {}, "Recommendations"),
-    h("p", { class: "muted" }, "Grouped across resources and ranked by severity, your goal priorities, application criticality, breadth, savings, and effort."),
+    h("p", { class: "muted" }, "Grouped across resources and ranked by severity, your goal priorities, application criticality, breadth, savings, and effort.",
+      data.hidden_findings ? ` ${data.hidden_findings} findings marked accepted risk or dismissed are hidden.` : ""),
     filterBar,
     h("div", { class: "panel" }, data.items.length ? h("table", {},
       h("thead", {}, h("tr", {}, ["#", "Recommendation", "Pillar", "Severity", "Score", "Impact / effort", "Resources", "Savings", "Applications", "Goal conflict"].map((t) => h("th", {}, t)))),
@@ -297,17 +310,50 @@ async function renderRecommendation(source, ruleId) {
     item.affected_resources_monthly_cost ? h("p", { class: "small muted" }, `Affected resources cost ${money(item.affected_resources_monthly_cost)} over the last 30 days.`) : null);
 
   const resources = h("div", { class: "panel" }, h("h2", {}, `Affected resources (${item.findings.length})`),
-    h("table", {}, h("thead", {}, h("tr", {}, ["Resource", "Resource group", "Applications", "30-day cost", "Finding"].map((t) => h("th", {}, t)))),
+    h("table", {}, h("thead", {}, h("tr", {}, ["", "Resource", "Resource group", "Applications", "30-day cost", "Status", "Finding"].map((t) => h("th", {}, t)))),
       h("tbody", {}, item.findings.slice(0, 100).map((f) => h("tr", {},
-        h("td", {}, f.resource || "—", h("div", { class: "small muted" }, f.resource_type)),
+        h("td", {}, h("input", { type: "checkbox", "data-finding": f.id, "aria-label": `Select ${f.resource || f.id}` })),
+        h("td", {}, f.resource || "—", h("div", { class: "small muted" }, [f.resource_type, f.location].filter(Boolean).join(" · "))),
         h("td", {}, f.resource_group || "—"),
         h("td", { class: "small" }, f.applications.join(", ")),
         h("td", {}, f.monthly_cost ? money(f.monthly_cost) : ""),
+        h("td", { class: "small" }, statusBadge(f.status) || "Open", f.tracking && f.tracking.note ? h("div", { class: "muted" }, f.tracking.note) : null,
+          f.tracking && f.tracking.review_by ? h("div", { class: "muted" }, `Review by ${f.tracking.review_by}`) : null),
         h("td", { class: "small" }, h("code", {}, f.id), f.title !== item.recommendation ? h("div", { class: "muted" }, f.title) : null))))));
 
   const remediation = h("div", { class: "panel", id: "remediation" });
-  setView(header, h("div", { class: "grid two section" }, why, tradeoffs), h("div", { class: "section" }, remediation), h("div", { class: "section" }, resources));
+  setView(header, h("div", { class: "grid two section" }, why, tradeoffs), h("div", { class: "section" }, trackingPanel(item)),
+    h("div", { class: "section" }, remediation), h("div", { class: "section" }, resources));
   loadRemediation(remediation, representative.id, false);
+}
+
+function trackingPanel(item) {
+  const counts = Object.entries(item.status_counts || {});
+  const status = h("select", { "aria-label": "New status" }, STATUSES.map((s) => h("option", { value: s }, s)));
+  const note = h("input", { type: "text", maxlength: 500, size: 60, placeholder: "Reason or note (required for accepted risk and dismissed)", "aria-label": "Reason or note" });
+  const reviewBy = h("input", { type: "date", "aria-label": "Review by" });
+  const reviewField = h("label", { class: "row small" }, "Review by (optional)", reviewBy);
+  const sync = () => { reviewField.hidden = status.value !== "Accepted risk"; };
+  status.addEventListener("change", sync);
+  sync();
+  const apply = async () => {
+    const selected = [...view.querySelectorAll("[data-finding]:checked")].map((c) => c.dataset.finding);
+    const body = { status: status.value, note: note.value.trim(), ...(selected.length ? { finding_ids: selected } : { source: item.source, rule_id: item.rule_id }) };
+    if (status.value === "Accepted risk" && reviewBy.value) body.review_by = reviewBy.value;
+    try {
+      const result = await api("/api/tracking", { method: "PUT", body: JSON.stringify(body) });
+      toast(`Marked ${result.updated} finding${result.updated === 1 ? "" : "s"} ${result.status}.`);
+      route();
+    } catch (error) {
+      toast(`Couldn't update the status: ${error.message}`);
+    }
+  };
+  return h("div", { class: "panel stack" },
+    h("div", { class: "spread" }, h("h2", {}, "Status"), h("a", { href: "#/tracking", class: "small" }, "All tracked findings →")),
+    h("div", { class: "row" }, counts.map(([s, n]) => h("span", { class: `badge status ${slug(s)}` }, `${s}: ${n}`))),
+    h("p", { class: "small muted" }, "Applies to the resources you check below, or to all of them. The next scan verifies Fixed: gone means Resolved, still there means it reopens. Accepted risk and dismissed leave the rankings."),
+    h("div", { class: "row" }, status, note), reviewField,
+    h("div", {}, h("button", { class: "primary", onclick: apply }, "Update status")));
 }
 
 async function loadRemediation(panel, findingId, start, refresh = false) {
@@ -420,9 +466,15 @@ async function renderProfile() {
         PRIORITIES.map((p) => h("option", { value: p, selected: profile.goals[pillar].priority === p }, p)))),
       h("td", {}, h("input", { type: "text", "data-objective": pillar, value: profile.goals[pillar].objective || "", maxlength: 500, "aria-label": `${pillar} objective` }))))));
   const target = h("input", { type: "number", min: 0, max: 100, step: 1, id: "cost-target", value: profile.cost_reduction_target_percent ?? "" });
+  const scopePanel = h("div", { class: "panel section", id: "scope" }, h("h2", {}, "Scan scope"),
+    h("p", { class: "muted" }, h("span", { class: "spinner" }), "Checking which subscriptions the dashboard and agent can read…"));
 
   const list = h("div", {});
-  const groupList = h("datalist", { id: "rg-list" }, groups.map((g) => h("option", { value: g })));
+  const groupList = h("div", { hidden: true },
+    h("datalist", { id: "rg-list" }, groups.map((g) => h("option", { value: g }))),
+    h("datalist", { id: "sub-list" }, (data.subscriptions || []).map((s) => h("option", { value: s }))),
+    h("datalist", { id: "region-list" }, (data.regions || []).map((r) => h("option", { value: r }))),
+    h("datalist", { id: "type-list" }, (data.resource_types || []).map((t) => h("option", { value: t }))));
   const addApp = (app) => list.append(appRow(app));
   profile.applications.forEach(addApp);
 
@@ -443,9 +495,12 @@ async function renderProfile() {
     for (const row of list.querySelectorAll(".app-row")) {
       const value = (name) => row.querySelector(`[name="${name}"]`).value.trim();
       const tags = value("tag_key") ? { [value("tag_key")]: value("tag_value") || "*" } : {};
-      const rgs = value("resource_groups").split(",").map((s) => s.trim()).filter(Boolean);
+      const rgs = splitList(value("resource_groups"));
       if (!value("name")) continue;
-      payload.applications.push({ name: value("name"), criticality: value("criticality"), resource_groups: rgs, tags, description: value("description") });
+      payload.applications.push({
+        name: value("name"), criticality: value("criticality"), resource_groups: rgs, tags, description: value("description"),
+        subscriptions: splitList(value("subscriptions")), regions: splitList(value("regions")), resource_types: splitList(value("resource_types")),
+      });
     }
     try {
       await api("/api/profile", { method: "PUT", body: JSON.stringify(payload) });
@@ -458,35 +513,157 @@ async function renderProfile() {
   setView(h("div", { class: "spread" }, h("div", {}, h("h1", {}, "Goals & applications"),
     h("p", { class: "muted" }, "Your goals drive how recommendations are ranked. The agent reads the same profile in chat.")),
     h("button", { class: "primary", onclick: save }, "Save")),
+    scopePanel,
     h("div", { class: "panel section" }, h("h2", {}, "Pillar goals"), goals,
       h("div", { class: "row section" }, h("label", { for: "cost-target" }, "Monthly cost-reduction target (%)"), target)),
     h("div", { class: "panel section" }, h("div", { class: "spread" }, h("h2", {}, "Applications"),
       h("button", { onclick: () => addApp({ name: "", criticality: "Standard", resource_groups: [], tags: {} }) }, "Add application")),
-      h("p", { class: "small muted" }, "Scope each application by resource groups (comma-separated) and/or a tag. Criticality boosts the ranking of its findings."),
+      h("p", { class: "small muted" }, "Resource groups (comma-separated), a tag, and subscriptions select an application's resources; regions and resource types narrow them, or alone select every matching resource. Criticality boosts the ranking of its findings."),
       groupList, list),
     suggestions);
+  loadScope(scopePanel);
 }
 
 function appRow(app) {
   const [tagKey, tagValue] = Object.entries(app.tags || {})[0] || ["", ""];
   const field = (label, input) => h("div", { class: "field" }, h("label", {}, label), input);
+  const list = (name, values, placeholder, datalist) => h("input", { name, value: (values || []).join(", "), placeholder, list: datalist });
   const row = h("div", { class: "app-row" },
     field("Name", h("input", { name: "name", value: app.name, maxlength: 80, required: true })),
     field("Criticality", h("select", { name: "criticality" }, CRITICALITY.map((c) => h("option", { value: c, selected: app.criticality === c }, c)))),
-    field("Resource groups", h("input", { name: "resource_groups", value: (app.resource_groups || []).join(", "), list: "rg-list" })),
+    field("Resource groups", list("resource_groups", app.resource_groups, "", "rg-list")),
     field("Tag (key = value)", h("div", { class: "row" }, h("input", { name: "tag_key", value: tagKey, placeholder: "key" }), h("input", { name: "tag_value", value: tagValue, placeholder: "value or *" }))),
+    field("Subscriptions", list("subscriptions", app.subscriptions, "subscription IDs", "sub-list")),
+    field("Only in regions", list("regions", app.regions, "e.g. eastus2", "region-list")),
+    field("Only resource types", list("resource_types", app.resource_types, "e.g. microsoft.web/sites", "type-list")),
     h("button", { class: "link", type: "button", "aria-label": "Remove application", onclick: () => row.remove() }, "Remove"),
     h("input", { type: "hidden", name: "description", value: app.description || "" }));
   return row;
+}
+
+const splitList = (text) => text.split(",").map((s) => s.trim()).filter(Boolean);
+
+// ---------- scan scope ----------
+
+function accessBadge(identity) {
+  const labels = { ready: "Ready", "missing roles": `Missing ${identity.missing.join(", ")}`, "no access": "No access", unknown: "Unknown" };
+  const cls = identity.status === "ready" ? "ok" : identity.status === "unknown" ? "" : "conflict";
+  return h("span", { class: `badge ${cls}`, title: identity.missing.join(", ") }, labels[identity.status] || identity.status);
+}
+
+function scopeRow(s) {
+  return h("tr", {},
+    h("td", {}, h("input", { type: "checkbox", "data-sub": s.subscription_id, checked: s.selected, "aria-label": `Scan ${s.name || s.subscription_id}` })),
+    h("td", {}, s.name || "—", h("div", { class: "small muted" }, s.subscription_id)),
+    h("td", { class: "small" }, s.state),
+    h("td", {}, accessBadge(s.identities.dashboard)),
+    h("td", {}, accessBadge(s.identities.agent)));
+}
+
+async function loadScope(panel) {
+  let data;
+  try {
+    data = await api("/api/scope");
+  } catch (error) {
+    panel.replaceChildren(h("h2", {}, "Scan scope"), h("p", { class: "error" }, `Couldn't check subscriptions: ${error.message}`));
+    return;
+  }
+  const tbody = h("tbody", {}, data.subscriptions.map(scopeRow));
+  const commands = data.subscriptions.filter((s) => s.selected && s.commands.length).flatMap((s) => s.commands);
+  const regions = h("div", { class: "chips" }, data.available_regions.length
+    ? data.available_regions.map((r) => h("label", { class: "row small" },
+      h("input", { type: "checkbox", "data-region": r.region, checked: data.regions.includes(r.region) }), `${r.region} (${r.resources})`))
+    : h("span", { class: "small muted" }, "Regions appear after the first scan."));
+
+  const addInput = h("input", { placeholder: "00000000-0000-0000-0000-000000000000", "aria-label": "Subscription ID to add", size: 40 });
+  const addResult = h("div", { class: "small" });
+  const add = async () => {
+    const id = addInput.value.trim().toLowerCase();
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)) {
+      addResult.replaceChildren(h("span", { class: "error" }, "Enter a subscription ID (GUID)."));
+      return;
+    }
+    addResult.replaceChildren(h("span", { class: "spinner" }), "Checking access…");
+    try {
+      const access = await api("/api/scope/check", { method: "POST", body: JSON.stringify({ subscription_id: id }) });
+      if (!panel.querySelector(`[data-sub="${id}"]`)) {
+        tbody.append(scopeRow({ subscription_id: id, name: "", state: "Added", selected: true, ...access }));
+      }
+      addResult.replaceChildren(access.ready
+        ? h("p", {}, "Both identities can read this subscription. Save the scope to include it.")
+        : h("div", {}, h("p", {}, "Added to the list. Before scanning it, an Owner or User Access Administrator of the subscription runs:"),
+          h("pre", {}, h("code", {}, access.commands.join("\n")))));
+    } catch (error) {
+      addResult.replaceChildren(h("span", { class: "error" }, error.message));
+    }
+  };
+  const save = async () => {
+    const subscription_ids = [...panel.querySelectorAll("[data-sub]")].filter((c) => c.checked).map((c) => c.dataset.sub);
+    const selectedRegions = [...panel.querySelectorAll("[data-region]")].filter((c) => c.checked).map((c) => c.dataset.region);
+    try {
+      await api("/api/scope", { method: "PUT", body: JSON.stringify({ subscription_ids, regions: selectedRegions }) });
+      toast("Scan scope saved. Run a scan to apply it.");
+      loadScope(panel);
+    } catch (error) {
+      toast(`Couldn't save the scope: ${error.message}`);
+    }
+  };
+
+  panel.replaceChildren(
+    h("div", { class: "spread" }, h("h2", {}, "Scan scope"), h("button", { onclick: save }, "Save scope")),
+    h("p", { class: "small muted" }, data.using_default
+      ? "No selection saved yet: scans use the subscriptions set at deployment (WAF_SUBSCRIPTION_IDS). Select subscriptions and save to choose your own."
+      : "Scans, the daily scan job, and the agent use this selection. Clear every box and save to go back to the deployment default."),
+    h("table", {}, h("thead", {}, h("tr", {}, ["Scan", "Subscription", "State", "Dashboard access", "Agent access"].map((t) => h("th", {}, t)))), tbody),
+    commands.length ? h("div", { class: "callout section" }, h("p", {}, "Some selected subscriptions are missing read-only roles. An Owner or User Access Administrator runs:"),
+      h("pre", {}, h("code", {}, commands.join("\n")))) : null,
+    h("h3", { class: "section" }, "Add a subscription the dashboard can't see yet"),
+    h("div", { class: "row" }, addInput, h("button", { onclick: add }, "Check access")), addResult,
+    h("h3", { class: "section" }, "Regions"),
+    h("p", { class: "small muted" }, "Leave every region unchecked to scan all of them. Global resources are always included."),
+    regions);
+}
+
+// ---------- tracking ----------
+
+const trackingFilter = { status: "" };
+
+async function renderTracking() {
+  const query = trackingFilter.status ? `?status=${encodeURIComponent(trackingFilter.status)}` : "";
+  const data = await api(`/api/tracking${query}`);
+  const counts = data.by_status || {};
+  const chips = h("div", { class: "filters" }, ["In progress", "Fixed", "Accepted risk", "Dismissed", "Resolved", "Open"].map((s) =>
+    h("button", { type: "button", class: trackingFilter.status === s ? "primary" : "", "aria-pressed": trackingFilter.status === s ? "true" : "false",
+      onclick: () => { trackingFilter.status = trackingFilter.status === s ? "" : s; route(); } }, `${s} (${counts[s] || 0})`)));
+  const rows = data.items.map((r) => h("tr", {},
+    h("td", {}, statusBadge(r.effective_status) || "Open",
+      r.effective_status !== r.status ? h("div", { class: "small muted" }, "Review date passed") : null),
+    h("td", {}, r.title || r.finding_id, h("div", { class: "small muted" }, r.resource_name, " · ", h("code", {}, r.finding_id))),
+    h("td", {}, r.pillar ? pillarBadge(r.pillar) : ""),
+    h("td", { class: "small" }, r.note || "", r.review_by ? h("div", { class: "muted" }, `Review by ${r.review_by}`) : null),
+    h("td", { class: "small" }, ago(r.updated_at), h("div", { class: "muted" }, r.updated_by))));
+  setView(
+    h("h1", {}, "Tracking"),
+    h("p", { class: "muted" }, "Decisions recorded on findings. Each scan verifies findings marked Fixed: gone means Resolved, still there means they reopen. Accepted risk comes back when its review date passes."),
+    data.resolved_in_latest_scan ? h("div", { class: "callout info section" }, `${data.resolved_in_latest_scan} tracked findings were resolved in the latest scan.`) : null,
+    data.review_due.length ? h("div", { class: "callout section" }, `${data.review_due.length} accepted risks are due for review.`) : null,
+    chips,
+    h("div", { class: "panel" }, rows.length
+      ? h("table", {}, h("thead", {}, h("tr", {}, ["Status", "Finding", "Pillar", "Reason or note", "Updated"].map((t) => h("th", {}, t)))), h("tbody", {}, rows))
+      : h("p", { class: "muted" }, "Nothing tracked yet. Open a recommendation and set a status, or ask the agent.")));
 }
 
 // ---------- IaC review ----------
 
 async function renderIacList() {
   const data = await api("/api/iac/reviews");
-  const fileInput = h("input", { type: "file", id: "iac-file", accept: ".zip,.bicep,.bicepparam,.json" });
+  const languages = data.languages || {};
+  const terraformBaselines = data.terraform_baselines || {};
+  const terraformReady = !!(languages.terraform && languages.terraform.available);
+  const bicepReady = !languages.bicep || languages.bicep.available;
+  const fileInput = h("input", { type: "file", id: "iac-file", accept: ".zip,.bicep,.bicepparam,.json,.tf,.tfvars" });
   const lens = h("select", { id: "iac-lens", "aria-label": "Rule set" },
-    Object.entries(data.baselines).map(([value, label]) => h("option", { value }, label)));
+    Object.entries(data.baselines).map(([value, label]) => h("option", { value }, value in terraformBaselines ? label : `${label} (Bicep and ARM only)`)));
   const status = h("div", { class: "small muted", role: "status" });
   const submit = async (start) => {
     status.replaceChildren(h("span", { class: "spinner" }), "Starting the review…");
@@ -510,17 +687,21 @@ async function renderIacList() {
       return body;
     });
   };
-  const sample = () => submit(() => api(`/api/iac/reviews/sample?baseline=${encodeURIComponent(lens.value)}`, { method: "POST", body: "{}" }));
+  const sample = (language) => submit(() => api(`/api/iac/reviews/sample?${new URLSearchParams({ baseline: lens.value, language })}`, { method: "POST", body: "{}" }));
+  const missing = Object.values(languages).filter((l) => !l.available).map((l) => l.reason);
 
   const form = h("div", { class: "panel stack" },
     h("h2", {}, "Review infrastructure as code before you deploy"),
-    h("p", { class: "muted small" }, "Upload a .zip of your Bicep project, a single .bicep or .bicepparam file, or an ARM template. Templates are compiled and checked with PSRule for Azure, whose rules map to the Well-Architected pillars, then ranked against your goals. Required parameters without values get labeled placeholders. Don't upload files that contain secrets."),
-    data.available ? null : h("div", { class: "callout" }, data.unavailable_reason || "IaC review isn't available on this server."),
+    h("p", { class: "muted small" }, "Upload a .zip of your Bicep or Terraform project, a single .bicep, .bicepparam, or .tf file, or an ARM template. Bicep and ARM templates are compiled and checked with PSRule for Azure, whose rules map to the Well-Architected pillars; required parameters without values get labeled placeholders. Terraform is scanned statically with Trivy's Azure checks (no init, plan, or module downloads; modules must be local folders in the upload), mapped to pillars, and variables come from terraform.tfvars or *.auto.tfvars. Results are ranked against your goals. Don't upload files that contain secrets."),
+    data.available ? (missing.length ? h("div", { class: "callout info small" }, missing.join(" ")) : null)
+      : h("div", { class: "callout" }, data.unavailable_reason || "IaC review isn't available on this server."),
     h("div", { class: "filters" },
       h("div", { class: "field" }, h("label", { for: "iac-file" }, "Files"), fileInput),
       h("div", { class: "field" }, h("label", { for: "iac-lens" }, "Rule set (lens)"), lens),
       h("button", { class: "primary", type: "button", onclick: upload, disabled: !data.available }, "Review"),
-      h("button", { type: "button", onclick: sample, disabled: !data.available }, "Try the sample project")),
+      h("button", { type: "button", onclick: () => sample("bicep"), disabled: !bicepReady || !data.available }, "Try the Bicep sample"),
+      h("button", { type: "button", onclick: () => sample("terraform"), disabled: !terraformReady }, "Try the Terraform sample")),
+    h("p", { class: "small muted" }, "For Terraform, \"All pillars\" runs every Trivy Azure check and a pillar keeps the checks mapped to it; the Microsoft cloud security benchmark is Bicep and ARM only."),
     status);
 
   const rows = data.reviews.map((r) => h("tr", {
@@ -528,7 +709,8 @@ async function renderIacList() {
     onclick: () => (location.hash = `#/iac/${encodeURIComponent(r.review_id)}`),
     onkeydown: (e) => e.key === "Enter" && (location.hash = `#/iac/${encodeURIComponent(r.review_id)}`),
   },
-    h("td", {}, r.name), h("td", { class: "small" }, data.baselines[r.baseline] || r.baseline || ""),
+    h("td", {}, r.name, h("div", { class: "small muted" }, r.language === "terraform" ? "Terraform" : "Bicep / ARM")),
+    h("td", { class: "small" }, (r.language === "terraform" ? terraformBaselines : data.baselines)[r.baseline] || r.baseline || ""),
     h("td", { class: "small" }, r.created_at ? ago(r.created_at) : ""),
     h("td", {}, r.status === "running" ? h("span", {}, h("span", { class: "spinner" }), "Running") :
       r.status === "completed" ? "Completed" : h("span", { class: "error" }, "Failed")),
@@ -543,7 +725,9 @@ async function renderIacReview(reviewId) {
   const status = await api(`/api/iac/reviews/${encodeURIComponent(reviewId)}/status`).catch(() => null);
   const back = h("a", { href: "#/iac", class: "small" }, "← All reviews");
   if (status && status.status === "running") {
-    setView(back, h("div", { class: "panel section" }, h("p", {}, h("span", { class: "spinner" }), "Compiling the templates and running PSRule for Azure. This takes about a minute…")));
+    const running = status.language === "terraform" ? "Scanning the Terraform with Trivy. This takes under a minute…"
+      : "Compiling the templates and running PSRule for Azure. This takes about a minute…";
+    setView(back, h("div", { class: "panel section" }, h("p", {}, h("span", { class: "spinner" }), running)));
     setTimeout(() => location.hash === `#/iac/${encodeURIComponent(reviewId)}` && route(), 4000);
     return;
   }
@@ -554,18 +738,22 @@ async function renderIacReview(reviewId) {
     setView(back, h("div", { class: "panel section error" }, (status && status.error) || error.message));
     return;
   }
+  const terraform = r.language === "terraform";
   const header = h("div", { class: "panel stack" },
     h("a", { href: "#/iac", class: "small" }, "← All reviews"),
     h("h1", {}, r.name),
-    h("div", { class: "row" }, h("span", { class: "badge" }, r.lens), h("span", { class: "badge" }, `${r.file_list.length} files`),
+    h("div", { class: "row" }, h("span", { class: "badge" }, terraform ? "Terraform" : "Bicep / ARM"), h("span", { class: "badge" }, r.lens),
+      h("span", { class: "badge" }, `${r.file_list.length} files`),
       h("span", { class: "badge" }, `${r.resources} resources evaluated`), h("span", { class: "badge" }, `${r.rules_failed} rules failed`),
       h("span", { class: "badge" }, `${r.rules_passed} checks passed`),
       h("span", { class: "badge", title: Object.entries(r.tools || {}).map(([k, v]) => `${k} ${v}`).join(", ") }, `${r.duration_s}s`)),
     r.error ? h("div", { class: "callout" }, h("strong", {}, "Review failed: "), r.error) : null,
-    r.compile_errors.length ? h("div", { class: "callout" }, h("strong", {}, "Didn't compile: "), h("ul", { class: "plain" }, r.compile_errors.map((e) => h("li", { class: "small" }, e)))) : null,
-    Object.keys(r.parameters_assumed).length ? h("div", { class: "callout info small" }, h("strong", {}, "Placeholder values were used for: "),
+    r.compile_errors.length ? h("div", { class: "callout" }, h("strong", {}, terraform ? "Parser warnings: " : "Didn't compile: "), h("ul", { class: "plain" }, r.compile_errors.map((e) => h("li", { class: "small" }, e)))) : null,
+    Object.keys(r.parameters_assumed).length ? h("div", { class: "callout info small" },
+      h("strong", {}, terraform ? "Variables without a value (checks that depend on them may not run): " : "Placeholder values were used for: "),
       Object.entries(r.parameters_assumed).map(([file, names]) => `${file}: ${names.join(", ")}`).join("; "),
-      ". Add a .bicepparam file to review with real values.") : null,
+      terraform ? ". Add a terraform.tfvars file to review with real values." : ". Add a .bicepparam file to review with real values.") : null,
+    (r.notes || []).length ? h("div", { class: "small muted" }, r.notes.join(" ")) : null,
     r.errors.length ? h("details", { class: "small" }, h("summary", {}, `${r.errors.length} rule or expansion errors`), h("ul", { class: "plain" }, r.errors.map((e) => h("li", {}, e)))) : null);
 
   const pillarPanel = h("div", { class: "panel bars" }, h("div", { class: "spread" }, h("h2", {}, "Failed checks by pillar"),
@@ -588,9 +776,9 @@ async function renderIacReview(reviewId) {
           h("p", { class: "small" }, item.tradeoffs.note),
           h("table", {}, h("tbody", {}, item.targets.map((t) => h("tr", {},
             h("td", { class: "small" }, t.resource, h("div", { class: "muted" }, t.type)),
-            h("td", { class: "small" }, t.template, t.module_path && t.module_path.length ? h("div", { class: "muted" }, `module ${t.module_path.join(" / ")}`) : null),
+            h("td", { class: "small" }, t.line ? `${t.template}:${t.line}` : t.template, t.module_path && t.module_path.length ? h("div", { class: "muted" }, `module ${t.module_path.join(" / ")}`) : null),
             h("td", { class: "small" }, (t.reasons || []).join(" ")))))),
-          h("a", { class: "small", href: `https://azure.github.io/PSRule.Rules.Azure/en/rules/${encodeURIComponent(item.rule)}/`, target: "_blank", rel: "noopener noreferrer" }, `${item.rule} documentation`)));
+          h("a", { class: "small", href: item.docs_url || `https://azure.github.io/PSRule.Rules.Azure/en/rules/${encodeURIComponent(item.rule)}/`, target: "_blank", rel: "noopener noreferrer" }, `${item.rule} documentation`)));
         const toggle = () => { detail.hidden = !detail.hidden; };
         const row = h("tr", { class: "clickable", tabindex: 0, onclick: toggle, onkeydown: (e) => e.key === "Enter" && toggle() },
           h("td", { class: "muted" }, i + 1),
@@ -637,7 +825,7 @@ async function loadAgentReview(panel, reviewId, start, refresh = false) {
   }
   if (state.status === "error") panel.append(h("p", { class: "error" }, state.error));
   if (state.status !== "ready") {
-    panel.append(h("p", { class: "muted" }, "Get a summary of the architecture, the top risks for your goals, minimal Bicep changes, and the trade-offs."),
+    panel.append(h("p", { class: "muted" }, "Get a summary of the architecture, the top risks for your goals, minimal changes to your Bicep or Terraform, and the trade-offs."),
       h("button", { class: "primary", onclick: () => loadAgentReview(panel, reviewId, true) }, "Generate agent review"));
     return;
   }
@@ -721,6 +909,7 @@ async function route() {
     else if (page === "iac" && rest[0]) await renderIacReview(decodeURIComponent(rest[0]));
     else if (page === "iac") await renderIacList();
     else if (page === "profile") await renderProfile();
+    else if (page === "tracking") await renderTracking();
     else await renderOverview();
   } catch (error) {
     setView(scanFirst(error));

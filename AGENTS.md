@@ -8,8 +8,8 @@ This project was built with the microsoft-foundry skill. Before working on or an
 
 - `azure.yaml` — azd project: Foundry project, model deployment, and the hosted agent service
 - `src/well-architected-agent/main.py` — agent entry point (instructions and tool registration)
-- `src/well-architected-agent/waf/` — scanner: `collectors/` (Advisor, Defender, APRL, custom rules, cost), `scanner.py` (merge, dedupe, rank), `tools.py` (agent tools), `cli.py`
-- `src/well-architected-agent/waf/` — reasoning: `profile.py` (goals and applications), `prioritize.py` (scoring and the three recommendation levels), `themes.py` (architecture themes and trade-offs), `remediation.py` (live config and API versions for fixes)
+- `src/well-architected-agent/waf/` — scanner: `collectors/` (Advisor, Defender, APRL, custom rules, Azure Monitor utilization in `metrics.py`, cost), `scanner.py` (merge, dedupe, region scope, rank), `tools.py` (agent tools), `cli.py`
+- `src/well-architected-agent/waf/` — reasoning: `profile.py` (goals, applications, scan scope), `applications.py` (application matching), `prioritize.py` (scoring and the three recommendation levels), `themes.py` (architecture themes and trade-offs), `remediation.py` (live config and API versions for fixes), `tracking.py` (finding status and scan verification), `access.py` (subscription access checks for the Scan scope page)
 - `src/well-architected-agent/profile.json` — deployed goal profile; git-ignored because it names resource groups (template: `profile.example.json`)
 - `src/well-architected-agent/waf/store.py` — storage backends: local files, Cosmos DB (`cosmos.py`, REST with Entra auth), and the dashboard store API (used by the hosted agent)
 - `src/well-architected-agent/waf/iac.py` and `psrule.ps1` — pre-deployment IaC review: upload validation, Bicep compilation, PSRule for Azure, result mapping and ranking; runs only where pwsh, PSRule.Rules.Azure, and Bicep exist (the dashboard image)
@@ -37,7 +37,7 @@ azd ai agent invoke "your message"         # Invoke the deployed agent
 
 - Deterministic collectors (Resource Graph, Advisor, Defender for Cloud, Cost Management, Azure Monitor) gather evidence; the LLM prioritizes, explains, and generates remediation. Never let the model invent findings.
 - Ranking, themes, and trade-offs are computed in code so they're explainable and testable; the model explains them rather than inventing scores.
-- The agent identity is read-only on scanned scopes. Remediation is generated, never applied.
+- The agent identity is read-only on scanned scopes. Remediation is generated, never applied. The dashboard never assigns roles; the Scan scope page only checks access and shows the commands. Finding statuses record decisions and never change Azure.
 - Never commit scan output, subscription IDs, or secrets.
 - Don't add runtime dependencies without regenerating `uv.lock` against public PyPI; the Foundry remote build installs from it.
 - Data services in the target subscription are forced private: Cosmos DB is reachable only from the dashboard's VNet. The hosted agent uses the dashboard's store API; don't point it at Cosmos DB directly.

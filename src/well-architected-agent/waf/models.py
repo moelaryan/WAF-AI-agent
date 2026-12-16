@@ -34,7 +34,9 @@ class Source(str, Enum):
     DEFENDER = "Microsoft Defender for Cloud"
     APRL = "Azure Proactive Resiliency Library"
     RULES = "WAF agent rules"
+    METRICS = "Azure Monitor metrics"
     IAC = "PSRule for Azure"
+    IAC_TERRAFORM = "Trivy"
 
 
 class Finding(BaseModel):
@@ -52,6 +54,7 @@ class Finding(BaseModel):
     resource_type: str = ""
     resource_group: str = ""
     subscription_id: str = ""
+    location: str = ""
     monthly_savings: float | None = None
     monthly_cost: float | None = None
     currency: str | None = None
@@ -88,12 +91,19 @@ class ScanResult(BaseModel):
     started_at: datetime
     completed_at: datetime
     subscription_ids: list[str]
+    # Regions the scan was limited to (lowercase); empty means all regions.
+    regions: list[str] = Field(default_factory=list)
     resource_count: int = 0
     resource_types: dict[str, int] = Field(default_factory=dict)
     resource_groups: dict[str, int] = Field(default_factory=dict)
-    # Lowercase resource or resource group ID -> tags, and -> cost over the cost period.
+    # Resource counts per region before the region filter, so a scoped scan still lists every region.
+    region_counts: dict[str, int] = Field(default_factory=dict)
+    # "subscription|resource group|type|region" (lowercase) -> resource count, for application footprints.
+    resource_inventory: dict[str, int] = Field(default_factory=dict)
+    # Lowercase resource or resource group ID -> tags, -> cost over the cost period, and -> region.
     resource_tags: dict[str, dict[str, str]] = Field(default_factory=dict)
     resource_costs: dict[str, float] = Field(default_factory=dict)
+    resource_locations: dict[str, str] = Field(default_factory=dict)
     findings: list[Finding] = Field(default_factory=list)
     collectors: list[CollectorStatus] = Field(default_factory=list)
     cost: CostSummary | None = None

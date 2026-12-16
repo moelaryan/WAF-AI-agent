@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import os
 import re
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .profile import Profile
 
 _GUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
@@ -16,3 +20,8 @@ def subscription_ids_from_env() -> list[str]:
     if invalid:
         raise ValueError(f"WAF_SUBSCRIPTION_IDS contains values that aren't subscription GUIDs: {invalid}")
     return list(dict.fromkeys(ids))
+
+
+def scan_scope(profile: "Profile") -> tuple[list[str], list[str]]:
+    """Subscriptions and regions to scan: the profile's selection, falling back to WAF_SUBSCRIPTION_IDS."""
+    return (profile.scope.subscription_ids or subscription_ids_from_env()), list(profile.scope.regions)

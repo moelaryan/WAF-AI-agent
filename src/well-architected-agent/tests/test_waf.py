@@ -186,8 +186,10 @@ class FakeArm:
 
     async def resource_graph(self, query, subscription_ids, **_):
         self.queries.append(query)
-        if "summarize count() by type" in query:
-            return [{"type": "microsoft.compute/disks", "count_": 1}]
+        if "summarize count() by subscriptionId" in query:
+            return [{"subscriptionId": SUB, "resourceGroup": "rg1", "type": "microsoft.compute/disks", "location": "eastus2", "count_": 1}]
+        if "project id = tolower(id), location" in query:
+            return [{"id": DISK_ID.lower(), "location": "eastus2"}]
         if "advisorresources" in query:
             return [{"id": f"{DISK_ID}/providers/Microsoft.Advisor/recommendations/x", "subscriptionId": SUB, "category": "HighAvailability",
                      "impact": "High", "problem": "Use zone-redundant disks", "resourceId": DISK_ID, "recommendationTypeId": "t"}]

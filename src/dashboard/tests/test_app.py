@@ -205,6 +205,63 @@ class StoreApiTests(DashboardCase):
             self.assertEqual(self.client.get("/api/store/latest", headers={"X-MS-CLIENT-PRINCIPAL-ID": "agent-id"}).status_code, 200)
         self.assertEqual(self.client.post("/api/store/scans", content="{}", headers=HEADERS).status_code, 422)
 
+    def test_tracking_round_trip_through_dashboard(self):
+        from waf.tracking import Status, set_status
+
+        api = self.api_store()
+        scan = sample_scan()
+
+        async def run():
+            records = await api.load_tracking()
+            await api.save_tracking_records(set_status(records, scan.findings[:1], Status.DISMISSED, "Test account", "agent"))
+            return await api.load_tracking()
+
+        loaded = asyncio.run(run())
+        self.assertEqual(loaded[scan.findings[0].id].note, "Test account")
+        self.assertEqual(self.client.put("/api/store/tracking", content="[{\"bad\": 1}]", headers=HEADERS).status_code, 422)
+
+
+class ScopeAndTrackingRouteTests(DashboardCase):
+    def test_status_changes_hide_and_show_findings(self):
+        items = self.client.get("/api/recommendations").json()["items"]
+        self.assertEqual(items[0]["status"], "Open")
+        body = {"status": "Accepted risk", "finding_ids": ["F-000000000000"], "review_by": "2999-01-01"}
+        self.assertEqual(self.client.put("/api/tracking", json=body, headers=HEADERS).status_code, 422)  # needs a reason
+        body["note"] = "Zone outage tolerated for dev"
+        self.assertEqual(self.client.put("/api/tracking", json=body, headers=HEADERS).json()["updated"], 1)
+        data = self.client.get("/api/recommendations").json()
+        self.assertEqual((data["items"][0]["affected_resources"], data["hidden_findings"]), (2, 1))
+        shown = self.client.get("/api/recommendations", params={"include_suppressed": "true"}).json()["items"][0]
+        self.assertEqual(shown["status_counts"], {"Accepted risk": 1, "Open": 2})
+        whole = {"status": "In progress", "source": items[0]["source"], "rule_id": items[0]["rule_id"]}
+        self.assertEqual(self.client.put("/api/tracking", json=whole, headers=HEADERS).json()["updated"], 3)
+        tracking = self.client.get("/api/tracking").json()
+        self.assertEqual(tracking["by_status"], {"In progress": 3})
+        self.assertEqual(self.client.get("/api/summary").json()["tracking"]["by_status"], {"In progress": 3})
+
+    def test_scope_saved_separately_from_goals(self):
+        self.assertEqual(self.client.put("/api/scope", json={"subscription_ids": ["nope"]}, headers=HEADERS).status_code, 422)
+        scope = {"subscription_ids": [SUB], "regions": ["eastus2"]}
+        self.assertEqual(self.client.put("/api/scope", json=scope, headers=HEADERS).json()["scope"], scope)
+        payload = self.client.get("/api/profile").json()["profile"]
+        payload.pop("scope")
+        payload["cost_reduction_target_percent"] = 10
+        self.assertEqual(self.client.put("/api/profile", json=payload, headers=HEADERS).json()["profile"]["scope"], scope)
+
+    def test_scan_uses_saved_scope(self):
+        scope = {"subscription_ids": ["00000000-0000-0000-0000-000000000002"], "regions": ["westus"]}
+        self.client.put("/api/scope", json=scope, headers=HEADERS)
+        started = asyncio.Event()
+
+        async def fake_scan(subscriptions, regions):
+            self.seen = (subscriptions, regions)
+            started.set()
+
+        with mock.patch.object(dashboard, "_scan", fake_scan):
+            status = self.client.post("/api/scan", headers=HEADERS).json()
+        self.assertEqual((status["subscriptions"], status["regions"]), (1, ["westus"]))
+        self.assertEqual(self.seen, (scope["subscription_ids"], ["westus"]))
+
 
 class IacRouteTests(DashboardCase):
     def fake_analyze(self, files, name, baseline, review_id):
@@ -268,6 +325,30 @@ class IacRouteTests(DashboardCase):
             self.assertEqual(self.client.post("/api/iac/reviews", params={"name": "a.bicep"}, content=b"x").status_code, 403)
         self.assertEqual(self.client.get("/api/iac/reviews/iac-missing").status_code, 404)
         self.assertEqual(self.client.get("/api/iac/reviews/..%2Fprofile").status_code, 404)
+
+    def test_terraform_reviews(self):
+        upload = make_zip({"proj/main.tf": 'module "net" {\n  source = "./modules/net"\n}\n', "proj/modules/net/main.tf": "",
+                           "proj/package.json": "{}"})
+        with mock.patch.object(dashboard, "analyzer_available", return_value=(True, "")) as available, \
+                mock.patch.object(dashboard, "analyze", self.fake_analyze):
+            started = self.client.post("/api/iac/reviews", params={"name": "proj.zip"}, content=upload,
+                                       headers={**HEADERS, "Content-Type": "application/octet-stream"})
+            self.assertEqual(started.status_code, 202)
+            self.wait(f"/api/iac/reviews/{started.json()['review_id']}/status")
+            available.assert_called_with("terraform")
+            sample = self.client.post("/api/iac/reviews/sample", params={"language": "terraform"}, json={}, headers=HEADERS).json()
+            self.wait(f"/api/iac/reviews/{sample['review_id']}/status")
+            for body in ({"files": {"main.tf": ""}, "baseline": "Azure.MCSB.v1"}, {"files": {"main.tf": "", "main.bicep": ""}},
+                         {"files": {"main.tf": 'module "a" {\n  source = "git::https://example.com/m.git"\n}'}}):
+                with self.subTest(body=body):
+                    self.assertEqual(self.client.post("/api/iac/reviews/inline", json=body, headers=HEADERS).status_code, 422)
+        self.assertEqual(self.client.get(f"/api/iac/reviews/{started.json()['review_id']}").json()["file_list"],
+                         ["main.tf", "modules/net/main.tf"])
+        self.assertEqual(self.client.get(f"/api/iac/reviews/{sample['review_id']}").json()["file_list"],
+                         ["main.tf", "modules/network/main.tf"])
+        listing = self.client.get("/api/iac/reviews").json()
+        self.assertNotIn("Azure.MCSB.v1", listing["terraform_baselines"])
+        self.assertEqual(set(listing["languages"]), {"bicep", "terraform"})
 
     def test_store_routes_for_the_agent(self):
         from tests_support import sample_iac_review

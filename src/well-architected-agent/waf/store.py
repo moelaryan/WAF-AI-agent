@@ -25,16 +25,18 @@ from .iac import IacReview, review_index_entry
 from .models import Finding, ScanResult
 from .profile import Profile
 from .scanner import sort_key
+from .tracking import Status, TrackingRecord, load_records, reconcile
 
 KEEP_SCANS = 5
 KEEP_IAC_REVIEWS = 50
 BUNDLED_PROFILE = Path(__file__).resolve().parent.parent / "profile.json"
 SCAN_TTL_S = 30 * 24 * 3600
 INDEX_TTL_S = 180 * 24 * 3600
+RESOLVED_TTL_S = 180 * 24 * 3600
 MAP_CHUNK = 2000
 LIST_CHUNK = 300
 SOURCE_CHUNK_CHARS = 600_000
-_MAPS = ("resource_tags", "resource_costs")
+_MAPS = ("resource_tags", "resource_costs", "resource_locations", "resource_inventory")
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
 
 
@@ -104,6 +106,26 @@ class Store(ABC):
 
     @abstractmethod
     async def list_iac_reviews(self, limit: int = 50) -> list[dict[str, Any]]: ...
+
+    @abstractmethod
+    async def list_tracking(self) -> dict[str, dict[str, Any]]: ...
+
+    @abstractmethod
+    async def save_tracking(self, records: list[dict[str, Any]]) -> None: ...
+
+    async def load_tracking(self) -> dict[str, TrackingRecord]:
+        return load_records(await self.list_tracking())
+
+    async def save_tracking_records(self, records: list[TrackingRecord]) -> None:
+        if records:
+            await self.save_tracking([r.model_dump(mode="json") for r in records])
+
+    async def save_scan_and_reconcile(self, scan: ScanResult) -> str:
+        """Save a scan, then update finding statuses from it (Fixed -> Resolved or reopened)."""
+        location = await self.save_scan(scan)
+        records = await self.load_tracking()
+        await self.save_tracking_records(reconcile(records, scan))
+        return location
 
     async def load_latest(self) -> ScanResult | None:
         scan_id = await self.latest_scan_id()
@@ -188,6 +210,15 @@ class FileStore(Store):
     async def list_iac_reviews(self, limit: int = 50) -> list[dict[str, Any]]:
         paths = sorted((self.directory / "iac").glob("iac-*.json"), reverse=True)[:limit]
         return [review_index_entry(IacReview.model_validate_json(p.read_text(encoding="utf-8"))) for p in paths]
+
+    async def list_tracking(self) -> dict[str, dict[str, Any]]:
+        path = self.directory / "tracking.json"
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+    async def save_tracking(self, records: list[dict[str, Any]]) -> None:
+        current = await self.list_tracking()
+        current.update({_check_id(r["finding_id"]): r for r in records})
+        self._write(self.directory / "tracking.json", json.dumps(current, default=str))
 
 
 class CosmosStore(Store):
@@ -300,6 +331,19 @@ class CosmosStore(Store):
         entries = [{k: v for k, v in item.items() if not k.startswith("_") and k not in ("id", "pk", "ttl")} for item in items]
         return sorted(entries, key=lambda e: e["created_at"], reverse=True)[:limit]
 
+    async def list_tracking(self) -> dict[str, dict[str, Any]]:
+        items = await self.client.query("SELECT * FROM c", "tracking")
+        return {item["id"]: item["record"] for item in items if item.get("record")}
+
+    async def save_tracking(self, records: list[dict[str, Any]]) -> None:
+        async def upsert(record: dict[str, Any]) -> None:
+            item: dict[str, Any] = {"id": _check_id(record["finding_id"]), "pk": "tracking", "record": record}
+            # Resolved records expire after a while; active statuses are kept.
+            item["ttl"] = RESOLVED_TTL_S if record.get("status") == Status.RESOLVED.value else -1
+            await self.client.upsert(item, "tracking")
+
+        await asyncio.gather(*(upsert(record) for record in records))
+
 
 class ApiStore(Store):
     """Store accessed through the dashboard's API (/api/store/...) with Entra access tokens.
@@ -381,6 +425,12 @@ class ApiStore(Store):
 
     async def list_iac_reviews(self, limit: int = 50) -> list[dict[str, Any]]:
         return await self._call("GET", "/api/store/iac", params={"limit": limit}) or []
+
+    async def list_tracking(self) -> dict[str, dict[str, Any]]:
+        return await self._call("GET", "/api/store/tracking") or {}
+
+    async def save_tracking(self, records: list[dict[str, Any]]) -> None:
+        await self._call("PUT", "/api/store/tracking", content=json.dumps(records, default=str))
 
     async def start_iac_review(self, files: dict[str, str], name: str, baseline: str) -> dict[str, Any]:
         """Ask the dashboard, which has the Bicep CLI and PSRule for Azure, to review the files."""
