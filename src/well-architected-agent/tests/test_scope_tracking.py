@@ -169,6 +169,25 @@ class TrackingTests(unittest.TestCase):
         self.assertEqual(loaded[self.a.id].history[-1]["status"], "Fixed")
 
 
+class CostTests(unittest.TestCase):
+    def test_one_subscription_without_cost_data_keeps_the_others(self):
+        from waf.collectors import cost
+
+        new_sub = "00000000-0000-0000-0000-000000000009"
+
+        class Arm:
+            async def post(self, url, body, api_version=None):
+                if new_sub in url:
+                    raise ArmError(404, "GetAzureSubscriptionsById returns null")
+                return {"properties": {"columns": [{"name": "Cost"}, {"name": "ResourceId"}, {"name": "ServiceName"}, {"name": "Currency"}],
+                                       "rows": [[10.0, VM, "Virtual Machines", "USD"]]}}
+
+        data = asyncio.run(cost.collect(Arm(), [SUB, new_sub]))
+        self.assertEqual((data.summary.total, len(data.failed)), (10.0, 1))
+        with self.assertRaises(ArmError):
+            asyncio.run(cost.collect(Arm(), [new_sub]))
+
+
 class FakeAccessArm:
     def __init__(self, roles_by_principal, denied=()):
         self.roles, self.denied = roles_by_principal, set(denied)

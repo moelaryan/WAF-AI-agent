@@ -24,11 +24,15 @@ AGENT_ROOT = ROOT / "src" / "well-architected-agent"
 
 def project_endpoint() -> str:
     values = subprocess.run(["azd", "env", "get-values"], cwd=ROOT, capture_output=True, text=True, check=True, shell=True).stdout
+    env = {}
     for line in values.splitlines():
         key, _, value = line.partition("=")
-        if key == "AZURE_AI_PROJECT_ENDPOINT":
-            return value.strip().strip('"')
-    raise SystemExit("AZURE_AI_PROJECT_ENDPOINT isn't set in the azd environment.")
+        env[key] = value.strip().strip('"')
+    # Newer Foundry providers set FOUNDRY_PROJECT_ENDPOINT instead of AZURE_AI_PROJECT_ENDPOINT.
+    for key in ("AZURE_AI_PROJECT_ENDPOINT", "FOUNDRY_PROJECT_ENDPOINT", "AGENT_WELL_ARCHITECTED_AGENT_PROJECT_ENDPOINT"):
+        if env.get(key):
+            return env[key]
+    raise SystemExit("No Foundry project endpoint in the azd environment.")
 
 
 def summarize(items: list[dict]) -> None:

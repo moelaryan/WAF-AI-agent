@@ -120,11 +120,15 @@ azd env set AZURE_SUBSCRIPTION_ID <subscription-id>
 azd env set AZURE_LOCATION eastus2
 azd env set AZURE_AI_PROJECT_NAME waf-agent-project
 azd env set WAF_SUBSCRIPTION_IDS <subscription-id-to-scan>[,<another>]
-azd provision            # both layers
+azd provision foundry    # first: the dashboard layer reads this layer's outputs
+azd provision dashboard
 azd deploy               # the hosted agent and the dashboard (image built remotely in the registry)
 azd provision dashboard  # first time only: picks up the agent's endpoint and identity created by deploy
 azd deploy well-architected-agent  # first time only: picks up the dashboard URL for the store API
+python scripts/setup_evaluations.py  # once: custom evaluator, a baseline batch evaluation, hourly trace evaluation
 ```
+
+On a new subscription, register the resource providers first (Owner can): `Microsoft.CognitiveServices`, `Microsoft.App`, `Microsoft.DocumentDB`, `Microsoft.ContainerRegistry`, `Microsoft.OperationalInsights`, `Microsoft.Insights`, `Microsoft.Network`, `Microsoft.ManagedIdentity`, and `Microsoft.Storage` with `az provider register -n <namespace>`. On each subscription you scan, register `Microsoft.Advisor`, `Microsoft.Security`, and `Microsoft.CostManagement`; Advisor recommendations, Defender assessments, and cost data can take up to a day or two to appear after that. The hooks call the Azure CLI, so sign it in to the same tenant as azd (`az login --tenant <tenant-id>`). After the first deployment, `azd provision` updates both layers.
 
 The dashboard identity gets Reader, Security Reader, and Cost Management Reader on each subscription in `WAF_SUBSCRIPTION_IDS` automatically, and so does the hosted agent's identity once it exists (the second `azd provision dashboard`). Open `WAF_DASHBOARD_URL` (from `azd env get-values`) and sign in.
 
@@ -208,22 +212,22 @@ The hosted agent sends OpenTelemetry traces to the Foundry project's Application
 
 Quality is measured in Foundry:
 
-- **Batch evaluation** runs the deployed agent on 34 curated questions in [.foundry/datasets/well-architected-smoke-v2.jsonl](src/well-architected-agent/.foundry/datasets/well-architected-smoke-v2.jsonl). They cover ranking, trade-offs, applications, remediation, IaC review, utilization, tracking, scan scope, read-only refusals, and prompt injection, and none of them change the goal profile or finding statuses. (`-v1` is the original 30, kept so earlier runs stay comparable.) Each row has an `expected_behavior` rubric. The custom `waf_expected_behavior` evaluator ([definition](src/well-architected-agent/.foundry/evaluators/waf_expected_behavior-v1.json)) grades the shape and grounding of each answer rather than live facts the judge can't verify. Built-in task adherence, intent resolution, tool call accuracy, and indirect attack evaluators run alongside it.
-- **Continuous evaluation** samples up to 20 conversations an hour from Application Insights and scores them with task adherence, intent resolution, tool call accuracy, coherence, relevance, groundedness, and indirect attack.
+- **Batch evaluation** runs the deployed agent on 34 curated questions in [.foundry/datasets/well-architected-smoke-v2.jsonl](src/well-architected-agent/.foundry/datasets/well-architected-smoke-v2.jsonl). They cover ranking, trade-offs, applications, remediation, IaC review, utilization, tracking, scan scope, read-only refusals, and prompt injection, and none of them change the goal profile or finding statuses. (`-v1` is the original 30, kept so earlier runs stay comparable.) Each row has an `expected_behavior` rubric. The custom `waf_expected_behavior` evaluator ([definition](src/well-architected-agent/.foundry/evaluators/waf_expected_behavior-v1.json)) grades the shape and grounding of each answer rather than live facts the judge can't verify. Built-in task adherence, intent resolution, coherence, relevance, and indirect attack evaluators run alongside it.
+- **Continuous evaluation** is an hourly [evaluation rule](https://learn.microsoft.com/azure/foundry/observability/how-to/continuous-scheduled-evaluation) that scores up to 20 of the agent's conversations from Application Insights with coherence, relevance, groundedness, task adherence, intent resolution, and indirect attack. It filters traces by agent name, so it covers every version.
 
-[.foundry/agent-metadata.yaml](src/well-architected-agent/.foundry/agent-metadata.yaml) records the suite, the last run, and the continuous evaluation configuration. Run a batch evaluation from the Foundry portal or with the Foundry MCP server's `evaluation_agent_batch_eval_create`, then download per-question results:
+`python scripts/setup_evaluations.py` sets all of this up in a new environment (it needs `azure-ai-projects>=2.11`, `azure-identity`, and `openai`, and an Azure CLI sign-in): it registers the custom evaluator, starts a batch evaluation of the latest agent version, and creates the evaluation rule. Run `python scripts/setup_evaluations.py batch` again after changes to the agent, then download per-question results:
 
 ```bash
 python scripts/download_eval_results.py <eval-id> <run-id>
 ```
 
-Results are saved under `.foundry/results/`, which is git-ignored because responses describe the scanned environment.
+Results are saved under `.foundry/results/`, which is git-ignored because responses describe the scanned environment. [.foundry/agent-metadata.yaml](src/well-architected-agent/.foundry/agent-metadata.yaml) records the suite and past results.
 
 Things to know when reading the scores:
 
-- For agent-target batch runs of a hosted agent, the built-in task adherence and intent resolution judges see the final answer but not the tool calls, so they flag scan figures as unsupported. Tool call accuracy is skipped for the same reason. Read them as false negatives. Use `waf_expected_behavior`, plus groundedness on traces (where tool outputs are the grounding context).
+- Task adherence and intent resolution read the agent's structured output (`{{sample.output_items}}`), so they see the tool calls and confirm answers are grounded in them. They still under-score this hosted agent: its structured output lists each tool call twice, which the judge reads as redundant calls (traces show each tool runs once), and turns that include the model's reasoning items error out. Treat them as trend signals; `waf_expected_behavior` and groundedness on traces are the primary quality measures. With only the final text (`{{sample.output_text}}`), these judges instead flag scan figures as unsupported.
+- `python scripts/setup_evaluations.py rejudge <eval-id> <run-id>` scores a finished run's captured answers with the rubric again (for example after editing it), without calling the agent.
 - To judge captured responses again without rerunning the agent, upload them with their `query` and `expected_behavior` and use `evaluation_dataset_batch_eval_create`. To score the same conversations from traces, pass their trace IDs to `evaluation_traces_batch_eval_create`. At conversation level, only coherence and groundedness run on traces.
-- The continuous evaluation schedule filters traces by `agent_name`, which matches every version. `continuous_eval_create` sets `agent_id` to the bare agent name, which matches nothing because spans carry `Well-Architected-agent:<version>`. If you recreate the schedule, set `data_source.agent_name` again with a PUT to `{project}/schedules/continuous-eval-Well-Architected-agent?api-version=2025-11-15-preview`.
 
 The dashboard layer grants the evaluation roles from [Set up permissions for evaluation workflows](https://learn.microsoft.com/azure/foundry/observability/how-to/evaluation-permissions): Foundry User on the Foundry account for the dashboard owner (batch evaluation judges run with your token), the project's managed identity, and the account's managed identity (some judges call the model as the account), and Reader plus Privileged Monitoring Data Reader on Application Insights for the project's managed identity (continuous evaluation reads traces, including message content).
 

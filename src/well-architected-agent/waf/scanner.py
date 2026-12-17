@@ -146,6 +146,8 @@ async def run_scan(
     outputs = [output for _, output in finding_results if output is not None]
     if cost_data is not None:
         cost_status.notes = f"{cost_data.summary.currency} {cost_data.summary.total:,.2f} over {cost.LOOKBACK_DAYS} days"
+        if cost_data.failed:
+            cost_status.notes += f". No cost data for {len(cost_data.failed)} subscription(s): {'; '.join(cost_data.failed)[:300]}"
     elif (cost_data := reusable_cost(previous, subscription_ids, started_at)) is not None:
         age = int((started_at - previous.completed_at).total_seconds() // 60)
         cost_status.notes = f"Reused cost data from {previous.scan_id} ({age} minutes old) because the query failed."

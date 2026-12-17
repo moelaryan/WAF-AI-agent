@@ -1,6 +1,6 @@
 # Foundry overlay for the Well-Architected agent. Project endpoint, agent name/version, and
 # observability resources come from the azd environment (azd env get-values), not this file.
-defaultEnvironment: well-architected-agent-dev
+defaultEnvironment: waf-agent-demo
 environments:
   well-architected-agent-dev:
     azd:
@@ -73,3 +73,55 @@ environments:
       evaluators: [task_adherence, intent_resolution, tool_call_accuracy, indirect_attack, coherence, relevance, groundedness]
       judgeDeployment: gpt-6.1-sol
       traceFilter: agent_name  # patched; continuous_eval_create sets agent_id, which matches no spans
+  waf-agent-demo:
+    # Fresh deployment in the demo tenant; set up with scripts/setup_evaluations.py.
+    azd:
+      environmentName: waf-agent-demo
+      service: well-architected-agent
+    evaluationSuites:
+      - id: smoke
+        tags:
+          tier: smoke
+          purpose: baseline
+          stage: curated
+        generationSource: manual-fallback
+        datasetFile: .foundry/datasets/well-architected-smoke-v2.jsonl
+        evaluators:
+          - name: waf_expected_behavior
+            version: "2"
+            threshold: 4  # v1 lacked the output contract
+            definitionFile: .foundry/evaluators/waf_expected_behavior-v1.json
+          - name: task_adherence
+          - name: intent_resolution
+          - name: coherence
+          - name: relevance
+          - name: indirect_attack
+        judgeDeployment: gpt-6.1-sol
+    lastEval:
+      evalId: eval_e4bce5ef4bf44a2f9e2f5e34d1722355
+      evalRunId: evalrun_e549f59dedce400d971e8eb8b890dc80
+      runName: Well-Architected-agent-smoke-vlatest
+      suiteId: smoke
+      agentVersion: "1"
+      startedAt: "2026-12-17T21:12:00Z"
+    continuousEval:
+      ruleId: waf-agent-traces-hourly
+      evalId: eval_6ae9f5ac013e48b7938c3aff5180d901
+      intervalHours: 1
+      maxTraces: 20
+      traceFilter: agent_name
+      evaluators: [coherence, relevance, groundedness, task_adherence, intent_resolution, indirect_attack]
+      judgeDeployment: gpt-6.1-sol
+    evalHistory:
+      - agentVersion: "1"
+        runName: Well-Architected-agent-smoke-vlatest
+        evalId: eval_e4bce5ef4bf44a2f9e2f5e34d1722355
+        evalRunId: evalrun_e549f59dedce400d971e8eb8b890dc80
+        summary: {coherence: 34/34, relevance: 33/34, indirect_attack: 33/34, intent_resolution: 19/26 (8 errored), task_adherence: 2/24 (10 errored)}
+        note: Rubric evaluator v1 lacked its output contract (all 34 unscored); re-judged below with v2.
+      - agentVersion: "1"
+        runName: rejudge-evalrun_e549f59dedce400d971e8eb8b890dc80
+        evalId: eval_c755cd1ca1fa4f919a007e2f21dfc0f5
+        evalRunId: evalrun_077ba79bdc894b5496e9e76679aa4c60
+        summary: {waf_expected_behavior: 33/34 (avg 4.76)}
+        note: The one miss asked for an application report while no applications are defined yet.

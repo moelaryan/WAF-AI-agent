@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any
 
@@ -19,6 +19,7 @@ TOP_N = 15
 class CostData:
     summary: CostSummary
     by_resource: dict[str, float]  # lowercase resource ID -> cost over the period
+    failed: list[str] = field(default_factory=list)  # "subscription: error" for subscriptions without cost data
 
 
 def query_body(start: date, end: date) -> dict[str, Any]:
@@ -80,12 +81,26 @@ async def collect(arm: ArmClient, subscription_ids: list[str], today: date | Non
     body = query_body(start, end)
     rows: list[list[Any]] = []
     columns: list[str] = []
+    failed: list[str] = []
     for subscription_id in subscription_ids:
         url: str | None = f"/subscriptions/{subscription_id}/providers/Microsoft.CostManagement/query"
-        while url:
-            data = await arm.post(url, body, API_VERSION)
-            properties = data.get("properties") or {}
-            columns = [column["name"] for column in properties.get("columns", [])] or columns
-            rows.extend(properties.get("rows") or [])
-            url = properties.get("nextLink")
-    return summarize(rows, columns, start, end)
+        sub_rows: list[list[Any]] = []
+        try:
+            while url:
+                data = await arm.post(url, body, API_VERSION)
+                properties = data.get("properties") or {}
+                columns = [column["name"] for column in properties.get("columns", [])] or columns
+                sub_rows.extend(properties.get("rows") or [])
+                url = properties.get("nextLink")
+        except Exception as exc:
+            # One subscription without cost data (new, or no access) shouldn't drop the others' costs.
+            if len(subscription_ids) == 1:
+                raise
+            failed.append(f"{subscription_id}: {str(exc)[:160]}")
+            continue
+        rows.extend(sub_rows)
+    if failed and len(failed) == len(subscription_ids):
+        raise RuntimeError("; ".join(failed)[:500])
+    result = summarize(rows, columns, start, end)
+    result.failed = failed
+    return result
