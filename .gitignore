@@ -21,3 +21,6 @@ src/well-architected-agent/profile.json
 # Foundry eval results contain agent responses about the scanned environment
 .foundry/results/
 **/.foundry/results/
+
+# Local MCP client configuration (names your dashboard URL)
+.vscode/mcp.json

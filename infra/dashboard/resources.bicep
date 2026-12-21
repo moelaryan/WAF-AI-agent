@@ -33,6 +33,8 @@ var privilegedMonitoringDataReader = 'dbc9c667-e97f-4491-aee6-90b9cf960190'
 var placeholderImage = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
 var image = empty(dashboardImage) ? placeholderImage : dashboardImage
 var azureCliAppId = '04b07795-8ddb-461a-bbee-02f9e1bf7b46'
+// Visual Studio Code's Microsoft sign-in, used by GitHub Copilot for the remote MCP server.
+var vscodeAppId = 'aebc6443-996d-45c2-90f0-388ff96faa56'
 // Principals allowed through dashboard sign-in: the owner (browser) and the hosted agent (API calls).
 var allowedPrincipals = filter([ allowedPrincipalId, agentPrincipalId ], id => !empty(id))
 
@@ -314,6 +316,10 @@ resource dashboard 'Microsoft.App/containerApps@2024-03-01' = {
             // Identities whose read access the Scan scope page checks.
             { name: 'WAF_DASHBOARD_PRINCIPAL_ID', value: identity.properties.principalId }
             { name: 'WAF_AGENT_PRINCIPAL_ID', value: agentPrincipalId }
+            // Token checks for the MCP endpoint (/mcp): the tenant, the dashboard API, and who may use it.
+            { name: 'WAF_TENANT_ID', value: tenant().tenantId }
+            { name: 'WAF_AUTH_CLIENT_ID', value: authClientId }
+            { name: 'WAF_MCP_PRINCIPALS', value: allowedPrincipalId }
           ])
           probes: [
             { type: 'Liveness', httpGet: { path: '/healthz', port: 8000 }, periodSeconds: 30 }
@@ -335,7 +341,8 @@ resource auth 'Microsoft.App/containerApps/authConfigs@2024-03-01' = if (!empty(
     globalValidation: {
       unauthenticatedClientAction: 'RedirectToLoginPage'
       redirectToProvider: 'azureactivedirectory'
-      excludedPaths: [ '/healthz' ]
+      // The MCP endpoint validates bearer tokens in the app and must answer 401 with its metadata, not redirect.
+      excludedPaths: [ '/healthz', '/mcp', '/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/mcp' ]
     }
     identityProviders: {
       azureActiveDirectory: {
@@ -350,7 +357,7 @@ resource auth 'Microsoft.App/containerApps/authConfigs@2024-03-01' = if (!empty(
           defaultAuthorizationPolicy: {
             // Client apps whose access tokens are accepted: the dashboard itself, Azure CLI (local
             // development), and the hosted agent's identity. Principals further limit who may call.
-            allowedApplications: filter([ authClientId, azureCliAppId, agentClientId ], id => !empty(id))
+            allowedApplications: filter([ authClientId, azureCliAppId, vscodeAppId, agentClientId ], id => !empty(id))
             allowedPrincipals: { identities: allowedPrincipals }
           }
         }

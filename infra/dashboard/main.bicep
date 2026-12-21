@@ -87,6 +87,7 @@ output WAF_REGISTRY_ENDPOINT string = resources.outputs.registryLoginServer
 output AZURE_RESOURCE_GROUP string = resourceGroupName
 output WAF_COSMOS_ENDPOINT string = resources.outputs.cosmosEndpoint
 output WAF_DASHBOARD_URL string = resources.outputs.dashboardUrl
+output WAF_MCP_URL string = '${resources.outputs.dashboardUrl}/mcp'
 output WAF_DASHBOARD_NAME string = resources.outputs.dashboardName
 output WAF_SCAN_JOB_NAME string = resources.outputs.scanJobName
 output WAF_DASHBOARD_IDENTITY_PRINCIPAL_ID string = resources.outputs.identityPrincipalId

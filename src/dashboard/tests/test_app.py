@@ -359,6 +359,75 @@ class IacRouteTests(DashboardCase):
         self.assertEqual(self.client.get(f"/api/store/iac/{review.review_id}").json()["sources"], review.sources)
 
 
+class McpTests(DashboardCase):
+    TENANT, CLIENT, USER = "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222", "33333333-3333-3333-3333-333333333333"
+    VSCODE = "aebc6443-996d-45c2-90f0-388ff96faa56"
+    MCP_HEADERS = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+
+    def rpc(self, method, params=None, headers=None):
+        body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}
+        return self.client.post("/mcp", json=body, headers={**self.MCP_HEADERS, **(headers or {})})
+
+    def call_tool(self, name, arguments=None, headers=None):
+        response = self.rpc("tools/call", {"name": name, "arguments": arguments or {}}, headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()["result"]
+
+    def test_tools_read_the_dashboard_data(self):
+        names = {t["name"] for t in self.rpc("tools/list").json()["result"]["tools"]}
+        self.assertTrue({"get_scan_summary", "get_prioritized_recommendations", "review_iac", "set_finding_status"} <= names)
+        result = self.call_tool("get_prioritized_recommendations", {"limit": 5})
+        self.assertEqual(result["structuredContent"]["items"][0]["affected_resources"], 3)
+        updated = self.call_tool("set_finding_status", {"status": "In progress", "finding_ids": ["F-000000000001"]})
+        self.assertEqual(updated["structuredContent"]["updated"], 1)
+        self.assertEqual(self.client.get("/api/tracking").json()["by_status"], {"In progress": 1})
+        missing = self.call_tool("get_finding_details", {"finding_id": "F-nope"})
+        self.assertTrue(missing["isError"])
+
+    def token(self, key, **overrides):
+        import jwt
+
+        now = int(time.time())
+        claims = {"iss": f"https://login.microsoftonline.com/{self.TENANT}/v2.0", "aud": self.CLIENT, "iat": now, "exp": now + 600,
+                  "scp": "user_impersonation", "azp": self.VSCODE, "oid": self.USER, "preferred_username": "me@contoso.com", **overrides}
+        return jwt.encode(claims, key, algorithm="RS256")
+
+    def test_authentication(self):
+        from cryptography.hazmat.primitives.asymmetric import rsa
+
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        other = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        env = {"WAF_REQUIRE_AUTH": "true", "WAF_TENANT_ID": self.TENANT, "WAF_AUTH_CLIENT_ID": self.CLIENT, "WAF_MCP_PRINCIPALS": self.USER}
+        with mock.patch.dict(os.environ, env), mock.patch("mcp_server.EntraTokenValidator._signing_key", lambda self, token: key.public_key()):
+            metadata = self.client.get("/.well-known/oauth-protected-resource/mcp").json()
+            self.assertEqual(metadata["resource"], "http://testserver/mcp")
+            self.assertEqual(metadata["authorization_servers"], [f"https://login.microsoftonline.com/{self.TENANT}/v2.0"])
+            self.assertEqual(metadata["scopes_supported"], [f"api://{self.CLIENT}/user_impersonation"])
+
+            anonymous = self.rpc("tools/list")
+            self.assertEqual(anonymous.status_code, 401)
+            self.assertIn('resource_metadata="http://testserver/.well-known/oauth-protected-resource/mcp"', anonymous.headers["www-authenticate"])
+            # Container Apps sign-in headers don't count on /mcp; only a bearer token does.
+            self.assertEqual(self.rpc("tools/list", headers={"X-MS-CLIENT-PRINCIPAL-ID": self.USER}).status_code, 401)
+
+            bearer = lambda token: {"Authorization": f"Bearer {token}"}
+            self.assertEqual(self.rpc("tools/list", headers=bearer(self.token(key))).status_code, 200)
+            self.assertEqual(self.rpc("tools/list", headers=bearer(self.token(key, aud=f"api://{self.CLIENT}"))).status_code, 200)
+            self.assertEqual(self.rpc("tools/list", headers=bearer(self.token(other))).status_code, 401)  # bad signature
+            self.assertEqual(self.rpc("tools/list", headers=bearer(self.token(key, aud="api://someone-else"))).status_code, 401)
+            self.assertEqual(self.rpc("tools/list", headers=bearer(self.token(key, iss="https://login.microsoftonline.com/x/v2.0"))).status_code, 401)
+            self.assertEqual(self.rpc("tools/list", headers=bearer(self.token(key, exp=int(time.time()) - 3600))).status_code, 401)
+            self.assertEqual(self.rpc("tools/list", headers=bearer(self.token(key, scp="other"))).status_code, 403)
+            self.assertEqual(self.rpc("tools/list", headers=bearer(self.token(key, azp="44444444-4444-4444-4444-444444444444"))).status_code, 403)
+            self.assertEqual(self.rpc("tools/list", headers=bearer(self.token(key, oid="55555555-5555-5555-5555-555555555555"))).status_code, 403)
+
+            result = self.call_tool("set_finding_status", {"status": "Dismissed", "finding_ids": ["F-000000000002"], "reason": "Test data"},
+                                    headers=bearer(self.token(key)))
+            self.assertEqual(result["structuredContent"]["updated"], 1)
+        record = asyncio.run(dashboard.state.store.load_tracking())["F-000000000002"]
+        self.assertEqual(record.updated_by, "me@contoso.com (MCP)")
+
+
 class RenderTests(unittest.TestCase):
     def test_markdown_is_sanitized(self):
         html = to_html("<script>alert(1)</script>\n\n[x](javascript:alert(1)) [ok](https://learn.microsoft.com)")

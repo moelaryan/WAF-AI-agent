@@ -54,8 +54,13 @@ try {
         }
     } | ConvertTo-Json -Depth 6 | Set-Content $patch
     az rest --method PATCH --uri "https://graph.microsoft.com/v1.0/applications/$($app.id)" --headers 'Content-Type=application/json' --body "@$patch" | Out-Null
-    # Pre-authorize Azure CLI so developers can get tokens for local runs without a consent prompt.
-    @{ api = @{ preAuthorizedApplications = @(@{ appId = $azureCli; delegatedPermissionIds = @($scopeId) }) } } |
+    # Pre-authorize Azure CLI (local runs) and Visual Studio Code (GitHub Copilot's MCP sign-in) for the
+    # dashboard API scope, so neither prompts for consent.
+    $vscode = 'aebc6443-996d-45c2-90f0-388ff96faa56'
+    @{ api = @{ preAuthorizedApplications = @(
+        @{ appId = $azureCli; delegatedPermissionIds = @($scopeId) },
+        @{ appId = $vscode; delegatedPermissionIds = @($scopeId) }
+    ) } } |
         ConvertTo-Json -Depth 6 | Set-Content $patch
     az rest --method PATCH --uri "https://graph.microsoft.com/v1.0/applications/$($app.id)" --headers 'Content-Type=application/json' --body "@$patch" | Out-Null
 } finally {

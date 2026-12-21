@@ -23,6 +23,7 @@ It runs as a [hosted agent on Microsoft Foundry Agent Service](https://learn.mic
 - **Hosted agent** reads and writes the store through the dashboard's API with its Entra identity (`WAF_STORE_URL`, `WAF_STORE_SCOPE`), so it sees the same scans and goals as the dashboard.
 - **Scheduled scan job** runs `python -m waf.cli scan` daily at 06:00 UTC with the dashboard identity, so recommendations stay current.
 - **IaC review** runs in the dashboard container, which includes PowerShell 7, the Bicep CLI, and PSRule for Azure. The hosted agent asks the dashboard to review files shared in chat.
+- **MCP server**: the dashboard also serves `/mcp` for GitHub Copilot and other MCP clients, with Microsoft Entra sign-in (see [Use it from GitHub Copilot](#use-it-from-github-copilot-mcp)).
 
 ## How it works
 
@@ -34,10 +35,10 @@ Deterministic collectors gather the evidence; the model only ranks, explains, an
 | Microsoft Defender for Cloud | Resource Graph `securityresources`, unhealthy assessments | Security |
 | Azure Proactive Resiliency Library | Bundled [APRL](https://github.com/Azure/Azure-Proactive-Resiliency-Library-v2) Resource Graph queries, run only for resource types present | Reliability (Scalability → Performance, Monitoring → Operational Excellence) |
 | WAF agent rules | Custom Resource Graph checks for gaps (idle VMs, empty plans, unattached disks, unused public IPs, HDD OS disks) | Cost, Performance |
-| Azure Monitor metrics | 14 days of daily CPU (average and peak) for running VMs, App Service plans, and single Azure SQL databases, up to 300 resources per scan. Average below 5% with peak below 20% is underused; average above 80% is saturated. | Cost (downsize), Performance (scale up or out) |
+| Azure Monitor metrics | 14 days of daily average and peak utilization, one metrics call per resource, up to 300 resources per scan shared across types: CPU, used memory, OS/data disk IOPS consumed, and network for running VMs and scale sets; CPU and memory for App Service plans, PostgreSQL and MySQL flexible servers, and AKS nodes; CPU and data storage for single Azure SQL databases; server load and memory for Azure Cache for Redis and Azure Managed Redis; normalized RU consumption for provisioned-throughput Cosmos DB accounts. Underused when every load metric is low (CPU average below 5% with peak below 20%, memory peak below 40%, RU peak below 10%); saturated when CPU, memory, or disk average is above 80% or RU peaks above 90% on most days; storage above 80% (without auto-grow) is nearly full. | Cost (downsize), Performance (scale up or out), Reliability (grow storage) |
 | Azure Cost Management | Actual cost for the last 30 days by resource and service | Cost context and savings estimates |
 
-Findings get stable IDs (`F-xxxxxxxxxxxx`). The scanner removes duplicates across sources (an APRL check that restates an Advisor recommendation is merged into the Advisor finding and noted under `also_reported_by`; utilization on a resource Advisor already flags for the same pillar is added to the Advisor finding as `evidence.utilization`), attaches each resource's 30-day cost and region, and ranks by severity, savings, and pillar. Underused resources get an estimated saving of half their cost (one size or tier smaller), labeled as an estimate. A collector failure doesn't fail the scan; it's reported in the collector status.
+Findings get stable IDs (`F-xxxxxxxxxxxx`). The scanner removes duplicates across sources (an APRL check that restates an Advisor recommendation is merged into the Advisor finding and noted under `also_reported_by`; utilization on a resource Advisor already flags for the same pillar is added to the Advisor finding as `evidence.utilization`), attaches each resource's 30-day cost and region, and ranks by severity, savings, and pillar. Underused resources get an estimated saving of half their cost (one size or tier smaller), labeled as an estimate; Cosmos DB accounts get no estimate because the saving depends on the throughput setting. A collector failure doesn't fail the scan; it's reported in the collector status.
 
 ### Scan scope
 
@@ -152,6 +153,31 @@ Try the deployed agent:
 ```bash
 azd ai agent invoke "What should I fix first for my goals?"
 ```
+
+### Use it from GitHub Copilot (MCP)
+
+The dashboard is also a remote [MCP server](https://modelcontextprotocol.io) at `/mcp` (`WAF_MCP_URL` in `azd env get-values`), so GitHub Copilot in VS Code, or another MCP client, can use the same data without opening the dashboard. Add it to `.vscode/mcp.json` (or your user MCP configuration):
+
+```json
+{
+  "servers": {
+    "well-architected": { "type": "http", "url": "https://<your-dashboard>/mcp" }
+  }
+}
+```
+
+Start the server from the file or the MCP view. VS Code reads the server's protected resource metadata and asks you to sign in with Microsoft; nothing else to configure. Then ask Copilot in agent mode, for example "What should I fix first for reliability?" or "Review the Bicep in infra/ before I deploy it."
+
+| Tool | What it does |
+|---|---|
+| `get_scan_summary`, `get_prioritized_recommendations`, `get_recommendation`, `get_finding_details` | The latest scan, ranked against your goals, down to individual findings |
+| `get_application_report`, `get_architecture_insights`, `get_profile` | Application and architecture views, goals, and scan scope |
+| `get_remediation` | Portal, Azure CLI, and Bicep remediation for a finding (saved, or written by the agent in about a minute) |
+| `review_iac`, `get_iac_review`, `list_iac_reviews` | Pre-deployment review of Bicep, ARM, or Terraform files from your workspace |
+| `list_tracked_findings`, `set_finding_status` | Tracking; the status tool records a decision only when you ask |
+| `run_scan`, `get_scan_status` | Start a new read-only scan |
+
+How it's secured: `/mcp` and its metadata (`/.well-known/oauth-protected-resource`) are excluded from Container Apps sign-in so the endpoint can answer `401` with the metadata, and the app validates every bearer token itself: signature, issuer (your tenant), audience (the dashboard API), the `user_impersonation` scope, the client app (VS Code or Azure CLI, `WAF_MCP_CLIENT_APPS`), and the user (`WAF_MCP_PRINCIPALS`, the dashboard owner by default). Cookies aren't accepted on `/mcp`. The `preprovision` hook pre-authorizes VS Code for the API scope so there's no consent prompt. Like the dashboard, nothing here changes Azure.
 
 ### Run a scan without the agent
 

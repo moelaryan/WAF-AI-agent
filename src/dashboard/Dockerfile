@@ -50,7 +50,7 @@ RUN pip install -r requirements.txt
 
 # Shared scanner, prioritization, and IaC review package from the agent.
 COPY well-architected-agent/waf ./waf
-COPY dashboard/app.py dashboard/agent_client.py dashboard/render.py ./
+COPY dashboard/app.py dashboard/agent_client.py dashboard/render.py dashboard/mcp_server.py ./
 COPY dashboard/static ./static
 COPY dashboard/samples ./samples
 

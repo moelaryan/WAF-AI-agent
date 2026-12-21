@@ -81,6 +81,13 @@ Prompts that demo well:
 
 > "Shift left: the same goals and ranking apply to templates that haven't been deployed yet."
 
+**Optional (2 minutes) — the same agent in VS Code.** With the `well-architected` MCP server started (see the README), ask GitHub Copilot in agent mode:
+
+1. "What are my top three recommendations for reliability?" — Copilot calls `get_prioritized_recommendations`; the answer matches the dashboard.
+2. Open a Bicep or Terraform file and ask: "Review this before I deploy it." — Copilot sends the files to `review_iac` and proposes edits in place.
+
+> "Developers don't have to leave their editor. It's the same data and the same sign-in, through the open MCP standard — the Azure counterpart to the MCP server AWS announced."
+
 ### 8. Why you can trust it (2 minutes) — Foundry portal
 
 - **Traces**: open a recent conversation and show the span tree — `invoke_agent`, each `chat` call, and each `execute_tool` call with its tool name. Every answer traces back to the tools it used.
@@ -110,7 +117,7 @@ Based on the [AWS announcement](https://aws.amazon.com/blogs/aws/announcing-aws-
 | Remediation options | Console, CLI, updated IaC | Portal, Azure CLI, Bicep |
 | Roll out and verify | Step-by-step instructions to roll out and verify | Status tracking; the next scan verifies fixes and reopens ones still detected |
 | Pre-deployment review | Terraform, CloudFormation, CDK, with a chosen lens | Bicep, ARM, and Terraform, with pillar rule sets (plus the security benchmark for Bicep and ARM) |
-| Programmatic access | API, MCP server, plugins | Dashboard chat and the Foundry agent endpoint |
+| Programmatic access | API, MCP server, plugins | Remote MCP server with Microsoft Entra sign-in (GitHub Copilot and other MCP clients), dashboard chat, and the Foundry agent endpoint |
 | Evidence sources | AWS analysis of configurations, metrics, and topology | Advisor, Defender for Cloud, APRL, custom Resource Graph rules, Azure Monitor CPU utilization, Cost Management (no topology map yet) |
 | Quality and observability | Not described | Foundry tracing, batch evaluation, continuous evaluation |
 

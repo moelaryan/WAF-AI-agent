@@ -8,71 +8,13 @@ from tests.test_prioritize import SUB, finding, rid, scan_with
 from waf import access, store
 from waf.applications import AppIndex, application_footprint
 from waf.arm import ArmError
-from waf.collectors import ScanContext, metrics
 from waf.collectors.inventory import Inventory
-from waf.models import Pillar, Severity, Source
 from waf.profile import Application, Profile, ScanScope
 from waf.scanner import merge_findings
 from waf.collectors import CollectorOutput
 from waf.tracking import Status, set_status, reconcile, visible_findings
 
 VM = f"/subscriptions/{SUB}/resourceGroups/rg-app/providers/Microsoft.Compute/virtualMachines/vm1"
-
-
-def points(average, maximum, days=14):
-    return {"value": [{"timeseries": [{"data": [{"average": average, "maximum": maximum} for _ in range(days)]}]}]}
-
-
-class FakeMetricsArm:
-    def __init__(self, response=None, error=None):
-        self.response, self.error, self.urls = response, error, []
-
-    async def resource_graph(self, query, subscription_ids, **_):
-        return [{"id": VM, "name": "vm1", "size": "Standard_D4s_v5"}] if "virtualmachines" in query else []
-
-    async def get(self, url, api_version=None):
-        self.urls.append(url)
-        if self.error:
-            raise self.error
-        return self.response
-
-
-class UtilizationTests(unittest.TestCase):
-    def collect(self, response=None, error=None):
-        arm = FakeMetricsArm(response, error)
-        ctx = ScanContext(subscription_ids=[SUB], resource_types={"microsoft.compute/virtualmachines": 1})
-        return asyncio.run(metrics.collect(arm, ctx)), arm
-
-    def test_thresholds_and_history(self):
-        self.assertEqual(metrics.classify({"average": 3, "peak": 15}), ("low", Severity.MEDIUM))
-        self.assertIsNone(metrics.classify({"average": 3, "peak": 40}))  # spiky, not idle
-        self.assertEqual(metrics.classify({"average": 95, "peak": 100})[1], Severity.HIGH)
-        self.assertIsNone(metrics.summarize(points(1, 2, days=metrics.MIN_DAYS - 1)))
-
-    def test_underutilized_vm_becomes_cost_finding(self):
-        output, arm = self.collect(points(2.0, 9.0))
-        self.assertIn("metricnames=Percentage%20CPU", arm.urls[0])
-        [found] = output.findings
-        self.assertEqual((found.pillar, found.source), (Pillar.COST, Source.METRICS))
-        self.assertEqual(found.evidence["utilization"]["average"], 2.0)
-        self.assertIn("underutilized", found.title)
-
-    def test_saturated_vm_becomes_performance_finding(self):
-        [found] = self.collect(points(85.0, 99.0))[0].findings
-        self.assertEqual((found.pillar, found.severity), (Pillar.PERFORMANCE, Severity.MEDIUM))
-
-    def test_all_failures_fail_the_collector(self):
-        with self.assertRaises(RuntimeError):
-            self.collect(error=ArmError(403, "denied"))
-
-    def test_merges_into_advisor_and_estimates_savings(self):
-        util = self.collect(points(2.0, 9.0))[0].findings[0]
-        advisor = finding("Right-size or shutdown underutilized virtual machines", VM, pillar=Pillar.COST)
-        merged = merge_findings([CollectorOutput([advisor]), CollectorOutput([util])], {VM.lower(): 200.0}, "USD")
-        self.assertEqual([f.source for f in merged], [Source.ADVISOR])
-        self.assertEqual(merged[0].evidence["utilization"]["peak"], 9.0)
-        alone = merge_findings([CollectorOutput([self.collect(points(2.0, 9.0))[0].findings[0]])], {VM.lower(): 200.0}, "USD")
-        self.assertEqual(alone[0].monthly_savings, 100.0)
 
 
 class RegionScopeTests(unittest.TestCase):

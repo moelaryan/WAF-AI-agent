@@ -118,7 +118,8 @@ async def run_environment_scan() -> str:
     """Scan the selected Azure subscriptions and regions against the five Well-Architected pillars.
 
     Collects Azure Advisor, Microsoft Defender for Cloud, Azure Proactive Resiliency Library checks,
-    custom Well-Architected rules, 14 days of CPU utilization from Azure Monitor, resource tags, and the
+    custom Well-Architected rules, 14 days of utilization from Azure Monitor (CPU, memory, disk, storage,
+    and throughput for compute, database, cache, and AKS resources), resource tags, and the
     last 30 days of cost. Read-only; takes about 30-90 seconds. Updates finding statuses (findings marked
     Fixed are verified). Returns a summary ranked against the user's goal profile.
     """

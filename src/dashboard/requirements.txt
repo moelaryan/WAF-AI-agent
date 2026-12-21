@@ -5,3 +5,5 @@ pydantic>=2.7,<3
 azure-identity>=1.17,<2
 azure-core>=1.30,<2
 markdown-it-py>=3,<5
+mcp>=1.20,<2
+PyJWT[crypto]>=2.8,<3

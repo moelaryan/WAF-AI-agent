@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sys
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,6 +21,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.routing import Route
 
 from waf.access import check_access, scope_report
 from waf.applications import build_index, discover
@@ -52,6 +54,7 @@ from waf.themes import theme_for
 from waf.tracking import Status, TrackingRecord, set_status, status_of, summarize as tracking_summary, visible_findings
 
 from agent_client import AgentClient, AgentError
+from mcp_server import MCP_PATH, METADATA_PATHS, EntraTokenValidator, McpEndpoint, build_server, protected_resource_metadata
 from render import IAC_SECTION_KEYS, split_sections, to_html
 
 logger = logging.getLogger("dashboard")
@@ -95,6 +98,7 @@ class State:
         self.iac_tasks: dict[str, asyncio.Task] = {}
         self.iac_status: dict[str, dict[str, Any]] = {}
         self.iac_slots = asyncio.Semaphore(1)
+        self.mcp: Any = None
 
 
 state = State()
@@ -113,7 +117,12 @@ async def lifespan(_: FastAPI):
     state.store = create_store(_credential() if os.environ.get("WAF_COSMOS_ENDPOINT") else None)
     if endpoint := os.environ.get("WAF_AGENT_ENDPOINT"):
         state.agent = AgentClient(endpoint, _credential())
-    yield
+    # The MCP session manager runs once per server instance, so each app start gets a new one.
+    state.mcp = build_server(sys.modules[__name__])
+    state.mcp.streamable_http_app()
+    async with state.mcp.session_manager.run():
+        yield
+    state.mcp = None
     await state.store.aclose()
     if state.agent:
         await state.agent.aclose()
@@ -127,7 +136,8 @@ class SecurityMiddleware(BaseHTTPMiddleware):
     """
 
     async def dispatch(self, request: Request, call_next):
-        if request.url.path == "/healthz":
+        # /mcp checks bearer tokens itself (no cookies, so no cross-site risk); its metadata is public.
+        if request.url.path in ("/healthz", MCP_PATH, *METADATA_PATHS):
             return await call_next(request)
         if os.environ.get("WAF_REQUIRE_AUTH", "").lower() == "true" and not request.headers.get("x-ms-client-principal-id"):
             return JSONResponse({"detail": "Sign-in required."}, status_code=401)
@@ -816,3 +826,15 @@ async def store_save_iac(request: Request) -> dict[str, Any]:
 
 
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+
+# ---------- Remote MCP server for AI tools (see mcp_server.py) ----------
+
+
+@app.get(METADATA_PATHS[0], include_in_schema=False)
+@app.get(METADATA_PATHS[1], include_in_schema=False)
+async def oauth_protected_resource(request: Request) -> JSONResponse:
+    return protected_resource_metadata(request, EntraTokenValidator.from_env())
+
+
+app.router.routes.append(Route(MCP_PATH, endpoint=McpEndpoint(lambda: state.mcp), methods=["GET", "POST", "DELETE"]))

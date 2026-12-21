@@ -16,7 +16,7 @@ from .arm import ArmClient
 from .collectors import CollectorOutput, ScanContext, advisor, aprl, cost, defender, metrics, rules
 from .collectors.inventory import Inventory, collect_inventory, in_regions
 from .dedupe import find_duplicate
-from .models import PILLAR_ORDER, SEVERITY_RANK, CollectorStatus, Finding, ScanResult, Source
+from .models import PILLAR_ORDER, SEVERITY_RANK, CollectorStatus, Finding, Pillar, ScanResult, Source
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -75,8 +75,10 @@ def merge_findings(
         # Custom rules only fill gaps, so any Advisor finding on the same resource and pillar wins.
         if finding.source == Source.RULES and any(a.pillar == finding.pillar for a in same_resource):
             continue
-        # Utilization backs up Advisor's rightsizing on the same resource rather than repeating it.
-        if finding.source == Source.METRICS and (primary := next((a for a in same_resource if a.pillar == finding.pillar), None)):
+        # Utilization backs up Advisor's rightsizing (Cost or Performance) on the same resource rather than
+        # repeating it; other utilization findings, such as storage nearly full, stand on their own.
+        if (finding.source == Source.METRICS and finding.pillar in (Pillar.COST, Pillar.PERFORMANCE)
+                and (primary := next((a for a in same_resource if a.pillar == finding.pillar), None))):
             primary.evidence["utilization"] = finding.evidence.get("utilization")
             primary.evidence.setdefault("also_reported_by", []).append(f"{finding.source.value} {finding.rule_id}")
             continue
