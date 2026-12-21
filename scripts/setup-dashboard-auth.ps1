@@ -41,7 +41,8 @@ $scopeId = if ($scope) { $scope.id } else { [guid]::NewGuid().ToString() }
 $patch = Join-Path ([IO.Path]::GetTempPath()) "waf-app-$([guid]::NewGuid()).json"
 try {
     @{
-        identifierUris = @("api://$clientId")
+        # Keep other identifier URIs, such as the MCP URL that the postprovision hook adds.
+        identifierUris = @(@("api://$clientId") + @($app.identifierUris | Where-Object { $_ -and $_ -ne "api://$clientId" }))
         api = @{
             requestedAccessTokenVersion = 2
             oauth2PermissionScopes = @(@{

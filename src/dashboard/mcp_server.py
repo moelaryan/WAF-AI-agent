@@ -68,7 +68,7 @@ def _csv(name: str, default: tuple[str, ...] = ()) -> set[str]:
 
 
 class EntraTokenValidator:
-    """Validates v2 access tokens for api://<client-id>/user_impersonation issued by the tenant."""
+    """Validates v2 access tokens for the dashboard API's user_impersonation scope issued by the tenant."""
 
     def __init__(self, tenant_id: str, client_id: str, principals: set[str], client_apps: set[str]):
         self.tenant_id, self.client_id = tenant_id, client_id
@@ -83,9 +83,12 @@ class EntraTokenValidator:
             return None
         return cls(tenant, client, _csv("WAF_MCP_PRINCIPALS"), _csv("WAF_MCP_CLIENT_APPS", DEFAULT_CLIENT_APPS))
 
-    @property
-    def scope(self) -> str:
-        return f"api://{self.client_id}/{SCOPE_NAME}"
+    @staticmethod
+    def scope_for(resource: str) -> str:
+        # The scope is advertised under the MCP URL (also an identifier URI of the app registration) because MCP
+        # clients send that URL as the RFC 8707 resource, and Entra rejects a resource that doesn't match the
+        # scope (AADSTS9010010). Tokens are the same either way: v2 tokens carry the client ID as audience.
+        return f"{resource}/{SCOPE_NAME}"
 
     def _signing_key(self, token: str) -> Any:
         return self._keys.get_signing_key_from_jwt(token).key
@@ -115,17 +118,18 @@ def _base_url(request: Request) -> str:
 
 
 def protected_resource_metadata(request: Request, validator: EntraTokenValidator | None) -> JSONResponse:
-    base = _base_url(request)
-    body: dict[str, Any] = {"resource": f"{base}{MCP_PATH}", "bearer_methods_supported": ["header"],
+    resource = f"{_base_url(request)}{MCP_PATH}"
+    body: dict[str, Any] = {"resource": resource, "bearer_methods_supported": ["header"],
                             "resource_name": "Azure Well-Architected Agent"}
     if validator:
         body["authorization_servers"] = [validator.issuer]
-        body["scopes_supported"] = [validator.scope]
+        body["scopes_supported"] = [validator.scope_for(resource)]
     return JSONResponse(body, headers={"Cache-Control": "max-age=3600"})
 
 
 def _challenge(request: Request, validator: EntraTokenValidator, error: AuthError | None) -> JSONResponse:
-    parts = [f'resource_metadata="{_base_url(request)}{METADATA_PATHS[1]}"', f'scope="{validator.scope}"']
+    base = _base_url(request)
+    parts = [f'resource_metadata="{base}{METADATA_PATHS[1]}"', f'scope="{validator.scope_for(base + MCP_PATH)}"']
     if error:
         parts.append(f'error="{error.error}"')
     status = error.status if error else 401

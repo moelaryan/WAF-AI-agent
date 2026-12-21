@@ -20,4 +20,13 @@ if ($current -notcontains $redirect) {
     az ad app update --id $clientId --web-redirect-uris $redirect --enable-id-token-issuance true
     Write-Host "Sign-in redirect set to $redirect"
 }
+
+# MCP clients such as VS Code send the MCP URL as the token request's resource, and Entra only accepts it when
+# the URL is an identifier URI of the app whose scope is requested.
+$mcpUri = "$url/mcp"
+$uris = @(az ad app show --id $clientId --query "identifierUris" -o tsv)
+if ($uris -notcontains $mcpUri) {
+    az ad app update --id $clientId --identifier-uris @($uris + $mcpUri)
+    Write-Host "MCP identifier URI added: $mcpUri"
+}
 Write-Host "Dashboard: $url"

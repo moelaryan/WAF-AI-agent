@@ -402,11 +402,13 @@ class McpTests(DashboardCase):
             metadata = self.client.get("/.well-known/oauth-protected-resource/mcp").json()
             self.assertEqual(metadata["resource"], "http://testserver/mcp")
             self.assertEqual(metadata["authorization_servers"], [f"https://login.microsoftonline.com/{self.TENANT}/v2.0"])
-            self.assertEqual(metadata["scopes_supported"], [f"api://{self.CLIENT}/user_impersonation"])
+            # The scope sits under the resource URL so Entra accepts the resource parameter MCP clients send.
+            self.assertEqual(metadata["scopes_supported"], ["http://testserver/mcp/user_impersonation"])
 
             anonymous = self.rpc("tools/list")
             self.assertEqual(anonymous.status_code, 401)
             self.assertIn('resource_metadata="http://testserver/.well-known/oauth-protected-resource/mcp"', anonymous.headers["www-authenticate"])
+            self.assertIn('scope="http://testserver/mcp/user_impersonation"', anonymous.headers["www-authenticate"])
             # Container Apps sign-in headers don't count on /mcp; only a bearer token does.
             self.assertEqual(self.rpc("tools/list", headers={"X-MS-CLIENT-PRINCIPAL-ID": self.USER}).status_code, 401)
 
