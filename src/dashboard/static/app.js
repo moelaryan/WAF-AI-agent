@@ -918,7 +918,8 @@ async function loadScope(panel) {
     }
   };
 
-  panel.replaceChildren(
+  // replaceChildren renders null as the text "null", so drop the optional sections that are absent.
+  panel.replaceChildren(...[
     h("div", { class: "spread" }, h("h2", {}, "Scan scope"), h("button", { onclick: save }, "Save scope")),
     h("p", { class: "small muted" }, data.using_default
       ? "No selection saved yet: scans use the subscriptions set at deployment (WAF_SUBSCRIPTION_IDS). Select subscriptions and save to choose your own."
@@ -938,7 +939,7 @@ async function loadScope(panel) {
     h("div", { class: "row" }, mgInput, h("button", { onclick: addGroup }, "Check access")), mgResult,
     h("h3", { class: "section" }, "Regions"),
     h("p", { class: "small muted" }, "Leave every region unchecked to scan all of them. Global resources are always included."),
-    regions);
+    regions].filter(Boolean));
 }
 
 // ---------- tracking ----------
