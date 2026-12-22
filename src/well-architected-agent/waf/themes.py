@@ -29,6 +29,11 @@ class Theme:
 
 
 THEMES: tuple[Theme, ...] = (
+    Theme("dependencies", "Dependencies and failure modes",
+          r"single point of failure|blast radius|cross-region dependenc|dependency calls are",
+          "Medium", {R: 1, P: 1, C: -1},
+          "Removing a shared single point of failure means extra instances, zone-redundant tiers, or a second copy of the "
+          "dependency, which cost more; co-locating workloads and data can mean moving resources between regions."),
     Theme("idle-resources", "Idle and unused resources",
           r"no connections|not connected|unattached|not attached|not associated|has no apps|not deallocated|\bidle\b|unused|orphan",
           "Low", {C: 1, R: -1},
@@ -42,7 +47,7 @@ THEMES: tuple[Theme, ...] = (
           "Medium", {O: 1, R: 1, S: 1},
           "Upgrades can require redeployment, maintenance windows, or code changes, and newer SKUs can change the price."),
     Theme("self-healing", "Health probes and self-healing",
-          r"health check|health monitoring|auto heal|automatic repair|connection draining",
+          r"health check|health monitoring|auto heal|automatic repair|connection draining|server errors",
           "Low", {R: 1, O: 1},
           "Health probes need a meaningful endpoint; badly tuned probes can cause unnecessary restarts."),
     Theme("patching-maintenance", "Patching, hardening, and maintenance",
@@ -78,7 +83,7 @@ THEMES: tuple[Theme, ...] = (
           "Medium", {S: 1, C: -1, O: -1},
           "Private endpoints, firewalls, and DDoS protection add cost and DNS or routing complexity; restricting access can break existing clients."),
     Theme("scalability", "Scalability and performance tiers",
-          r"autoscale|auto-grow|accelerated networking|accelnet|nat gateway|snat|\bhdd\b|\bssd\b|premium|\btier\b|\bsku\b|right-?size|underutiliz|overutiliz|resize",
+          r"autoscale|auto-grow|accelerated networking|accelnet|nat gateway|snat|\bhdd\b|\bssd\b|premium|\btier\b|\bsku\b|right-?size|underutiliz|overutiliz|resize|throttl|response time",
           "Medium", {P: 1, R: 1, C: -1},
           "Higher tiers, premium disks, and extra capacity improve performance and headroom but cost more; validate with utilization data."),
 )

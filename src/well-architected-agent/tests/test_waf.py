@@ -184,8 +184,10 @@ class FakeArm:
         self.fail_cost = fail_cost
         self.queries: list[str] = []
 
-    async def resource_graph(self, query, subscription_ids, **_):
+    async def resource_graph(self, query, subscription_ids, **kwargs):
         self.queries.append(query)
+        if "resourcecontainers" in query:
+            return [{"subscriptionId": SUB.upper(), "name": "Demo"}] if kwargs.get("management_groups") == ["contoso"] else []
         if "summarize count() by subscriptionId" in query:
             return [{"subscriptionId": SUB, "resourceGroup": "rg1", "type": "microsoft.compute/disks", "location": "eastus2", "count_": 1}]
         if "project id = tolower(id), location" in query:
@@ -246,6 +248,16 @@ class ScanTests(unittest.TestCase):
     def test_requires_subscriptions(self):
         with self.assertRaises(ValueError):
             asyncio.run(run_scan([], arm=FakeArm()))
+
+    def test_management_groups_resolve_to_subscriptions(self):
+        with self.assertLogs("waf.scanner", level="ERROR"):
+            result = asyncio.run(run_scan([SUB], arm=FakeArm(), management_group_ids=["contoso"]))
+        self.assertEqual(result.subscription_ids, [SUB.lower()])  # the group's subscription isn't scanned twice
+        self.assertEqual(result.management_group_ids, ["contoso"])
+        self.assertIn("1 subscription(s) from management group(s) contoso", result.collectors[0].notes)
+        self.assertEqual(build_summary(result)["management_groups"], ["contoso"])
+        with self.assertRaisesRegex(ValueError, "no subscriptions"):
+            asyncio.run(run_scan([], arm=FakeArm(), management_group_ids=["empty"]))
 
 
 if __name__ == "__main__":

@@ -194,6 +194,20 @@ class PrioritizeTests(unittest.TestCase):
         quick = rank_recommendations(self.scan, Profile(), quick_wins_only=True)
         self.assertTrue(quick and all(item["effort"] == "Low" and item["impact"] == "High" for item in quick))
 
+    def test_workload_lens_filters_types_and_weights_pillars(self):
+        zone_key = "Enable zone redundancy for storage accounts"
+        base = {item["rule_id"]: item for item in rank_recommendations(self.scan, Profile())}
+        data = rank_recommendations(self.scan, Profile(), lens="data")
+        self.assertEqual([item["rule_id"] for item in data], [zone_key])
+        self.assertAlmostEqual(data[0]["score"], base[zone_key]["score"] * 1.25, delta=0.1)
+        self.assertIn("Data platform lens: Reliability weighted x1.25", data[0]["why"])
+        mission = {item["rule_id"]: item for item in rank_recommendations(self.scan, Profile(), lens="Lens.mission_critical")}
+        self.assertEqual(set(mission), set(base))
+        cost_key = "Review virtual network gateways with no connections"
+        self.assertEqual(mission[cost_key]["score"], base[cost_key]["score"])
+        with self.assertRaisesRegex(ValueError, "Unknown lens"):
+            rank_recommendations(self.scan, Profile(), lens="nope")
+
     def test_application_and_architecture_views(self):
         profile = Profile(applications=[Application(name="Shop", resource_groups=["rg-shop"])], cost_reduction_target_percent=50)
         report = application_report(self.scan, profile)

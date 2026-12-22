@@ -20,7 +20,7 @@ import logging
 import sys
 from pathlib import Path
 
-from .config import scan_scope
+from .config import scan_scope, scope_management_groups
 from .iac import BASELINES, is_iac_file, analyze, extract_files, normalize_files, review_summary
 from .profile import Profile
 from .scanner import run_scan
@@ -68,15 +68,17 @@ async def _run(args: argparse.Namespace, store: Store) -> int:
         return 0 if review.status == "completed" else 1
 
     profile = await store.load_profile()
-    if args.subscription:
+    management_groups: list[str] = list(args.management_group)
+    if args.subscription or management_groups:
         subscriptions, regions = args.subscription, args.region
     else:
         subscriptions, regions = scan_scope(profile)
+        management_groups = scope_management_groups(profile)
         regions = args.region or regions
-    if not subscriptions:
-        print("No subscriptions. Pass --subscription, select them on the dashboard, or set WAF_SUBSCRIPTION_IDS.", file=sys.stderr)
+    if not subscriptions and not management_groups:
+        print("No subscriptions. Pass --subscription or --management-group, select them on the dashboard, or set WAF_SUBSCRIPTION_IDS.", file=sys.stderr)
         return 2
-    result = await run_scan(subscriptions, previous=await store.load_latest(), regions=regions)
+    result = await run_scan(subscriptions, previous=await store.load_latest(), regions=regions, management_group_ids=management_groups)
     location = await store.save_scan_and_reconcile(result)
     _print(build_summary(result, profile=profile))
     print(f"\nSaved {len(result.findings)} findings to {location}", file=sys.stderr)
@@ -91,6 +93,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     scan = sub.add_parser("scan", help="scan subscriptions and save the result")
     scan.add_argument("--subscription", action="append", default=[], help="subscription ID (repeatable)")
+    scan.add_argument("--management-group", action="append", default=[], help="management group ID; scans every subscription under it (repeatable)")
     scan.add_argument("--region", action="append", default=[], help="limit to this region, e.g. eastus2 (repeatable)")
     sub.add_parser("summary", help="print the summary of the latest saved scan")
     profile = sub.add_parser("profile", help="show or upload the goal profile")

@@ -19,6 +19,7 @@ from waf.iac import (
     _collect,
     analyze,
     analyzer_available,
+    apply_lens,
     check_baseline,
     detect_language,
     entry_points,
@@ -27,6 +28,7 @@ from waf.iac import (
     normalize_files,
     parameters_file,
     placeholder_value,
+    psrule_baseline,
     review_findings,
     review_summary,
     scrubbed_env,
@@ -193,6 +195,59 @@ class MappingTests(unittest.TestCase):
             env = scrubbed_env(Path(tempfile.gettempdir()))
         self.assertTrue(not {"IDENTITY_HEADER", "AZURE_CLIENT_ID", "WAF_STORE_URL", "MY_SECRET", "STORAGE_KEY"} & set(env))
         self.assertIn("PATH", env)
+
+
+class LensTests(unittest.TestCase):
+    def test_lens_keeps_its_resource_types(self):
+        review = sample_review()
+        review.baseline = "Lens.data"
+        review.failures.append(IacResult(rule="Azure.AppService.MinTLS", pillar="Security", severity="High", synopsis="Use TLS 1.2.",
+                                         resource_type="Microsoft.Web/sites", resource_name="web", template="main.bicep"))
+        review.resources.append(IacResource(type="Microsoft.Web/sites", name="web", template="main.bicep"))
+        apply_lens(review)
+        self.assertEqual({f.rule for f in review.failures}, {"Azure.SQL.MinTLS", "Azure.Storage.UseReplication"})
+        self.assertEqual([r.name for r in review.resources], ["sql1"])
+        self.assertIn("kept 3 of 4 failed checks", review.notes[0])
+
+        terraform_review = IacReview(
+            review_id="iac-20260101-000000-tf02", name="tf", baseline="Lens.ai", language="terraform", created_at=datetime.now(timezone.utc),
+            failures=[IacResult(rule=rule, pillar="Security", severity="High", resource_type=kind, resource_name="x", template="main.tf")
+                      for rule, kind in (("AZU-0001", "azurerm_cognitive_account"), ("AZU-0002", "azurerm_mssql_server"),
+                                         ("AZU-0003", "azurerm_key_vault"))])
+        self.assertEqual([f.rule for f in apply_lens(terraform_review).failures], ["AZU-0001", "AZU-0003"])
+
+        mission = sample_review()
+        mission.baseline = "Lens.mission_critical"
+        self.assertEqual((len(apply_lens(mission).failures), mission.notes), (3, []))
+        self.assertEqual((psrule_baseline("Lens.ai"), psrule_baseline("Azure.MCSB.v1")), ("Azure.Default", "Azure.MCSB.v1"))
+
+    def test_summary_ranks_with_lens_weights(self):
+        base = {item["rule"]: item for item in review_summary(sample_review(), Profile())["recommendations"]}
+        review = sample_review()
+        review.baseline = "Lens.mission_critical"
+        summary = review_summary(review, Profile())
+        self.assertEqual(summary["lens"], "Mission-critical lens")
+        self.assertIn("mission-critical", summary["workload_lens"]["guidance_url"])
+        ranked = {item["rule"]: item for item in summary["recommendations"]}
+        storage = ranked["Azure.Storage.UseReplication"]
+        self.assertAlmostEqual(storage["score"], base["Azure.Storage.UseReplication"]["score"] * 1.5, delta=0.1)
+        self.assertIn("Mission-critical lens: Reliability weighted x1.5", storage["why"])
+        self.assertEqual(ranked["Azure.SQL.MinTLS"]["score"], base["Azure.SQL.MinTLS"]["score"])
+        self.assertFalse(any("lens" in reason for reason in ranked["Azure.SQL.MinTLS"]["why"]))
+
+    def test_unknown_lens_is_rejected(self):
+        check_baseline("terraform", "Lens.ai")
+        check_baseline("bicep", "Lens.saas")
+        for language in ("bicep", "terraform"):
+            with self.subTest(language=language), self.assertRaisesRegex(IacError, "Unknown rule set"):
+                check_baseline(language, "Lens.nope")
+
+    def test_stored_review_without_lens_still_loads(self):
+        stored = json.dumps(sample_review().model_dump(mode="json"))
+        review = IacReview.model_validate_json(stored)
+        summary = review_summary(review, Profile())
+        self.assertEqual((summary["lens"], summary["workload_lens"]), ("All pillars (PSRule Azure.Default)", None))
+        self.assertEqual(len(apply_lens(review).failures), 3)
 
 
 class StorageTests(unittest.TestCase):

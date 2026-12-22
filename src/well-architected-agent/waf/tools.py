@@ -15,11 +15,12 @@ from pydantic import Field, ValidationError
 
 from .applications import build_index, discover
 from .arm import ArmClient
-from .config import scan_scope
+from .config import scan_scope, scope_management_groups
 from .iac import (
     IacError, IacReview, analyze, analyzer_available, check_baseline, detect_language, normalize_files, review_summary,
     validate_references,
 )
+from .lenses import list_lenses
 from .models import Pillar, ScanResult
 from .prioritize import application_report, architecture_insights, rank_recommendations
 from .profile import Application, Criticality, Priority, Profile
@@ -28,6 +29,7 @@ from .scanner import run_scan
 from .store import ApiStore, Store, create_store
 from .summary import build_summary, compact, filter_findings, group_findings
 from .themes import theme_for
+from .topology import topology_view
 from .tracking import Status, TrackingRecord, set_status, status_of, summarize as tracking_summary, visible_findings
 
 PillarName = Literal["Reliability", "Security", "Cost Optimization", "Operational Excellence", "Performance Efficiency"]
@@ -35,6 +37,7 @@ SeverityName = Literal["High", "Medium", "Low"]
 PriorityName = Literal["High", "Medium", "Low", "Off"]
 CriticalityName = Literal["Mission-critical", "Business-critical", "Standard", "Non-production"]
 StatusName = Literal["Open", "In progress", "Fixed", "Accepted risk", "Dismissed"]
+LensName = Literal["ai", "mission_critical", "app_platform", "data", "saas"]
 MAX_LIMIT = 50
 
 _scan_lock = asyncio.Lock()
@@ -115,7 +118,8 @@ def _page(items: list[Any], limit: int, offset: int) -> dict[str, Any]:
 
 @tool(approval_mode="never_require")
 async def run_environment_scan() -> str:
-    """Scan the selected Azure subscriptions and regions against the five Well-Architected pillars.
+    """Scan the selected Azure subscriptions (and every subscription under selected management groups) and
+    regions against the five Well-Architected pillars.
 
     Collects Azure Advisor, Microsoft Defender for Cloud, Azure Proactive Resiliency Library checks,
     custom Well-Architected rules, 14 days of utilization from Azure Monitor (CPU, memory, disk, storage,
@@ -129,10 +133,15 @@ async def run_environment_scan() -> str:
         subscriptions, regions = scan_scope(profile)
     except ValueError as exc:
         return _dump({"error": str(exc)})
-    if not subscriptions:
+    management_groups = scope_management_groups(profile)
+    if not subscriptions and not management_groups:
         return _dump({"error": "No subscriptions are selected. Choose them on the dashboard's Goals & apps page, or set WAF_SUBSCRIPTION_IDS."})
     async with _scan_lock:
-        result = await run_scan(subscriptions, credential=_credential_instance(), previous=await _latest_scan(), regions=regions)
+        try:
+            result = await run_scan(subscriptions, credential=_credential_instance(), previous=await _latest_scan(), regions=regions,
+                                    management_group_ids=management_groups)
+        except ValueError as exc:
+            return _dump({"error": str(exc)})
         await _store_instance().save_scan_and_reconcile(result)
         _latest = result
     scan, tracking = await _visible_scan()
@@ -328,6 +337,7 @@ async def get_prioritized_recommendations(
     pillar: Annotated[PillarName | None, Field(description="Only this pillar.")] = None,
     application: Annotated[str | None, Field(description="Only findings on this defined application.")] = None,
     theme: Annotated[str | None, Field(description="Only this architecture theme (name or id from get_architecture_insights).")] = None,
+    lens: Annotated[LensName | None, Field(description="Workload lens (see list_workload_lenses): keeps findings on the lens's resource types and weights the pillars it emphasizes.")] = None,
     quick_wins_only: Annotated[bool, Field(description="Only high-impact, low-effort recommendations.")] = False,
     include_suppressed: Annotated[bool, Field(description="Include findings marked accepted risk or dismissed.")] = False,
     limit: Annotated[int, Field(description="Maximum items to return (1-50).")] = 10,
@@ -343,9 +353,20 @@ async def get_prioritized_recommendations(
     profile = await _current_profile()
     if application and profile.application(application) is None:
         return _dump({"error": f"No application named {application!r}.", "defined": [a.name for a in profile.applications]})
-    ranked = rank_recommendations(scan, profile, pillar=pillar, application=application, theme=theme,
-                                  quick_wins_only=quick_wins_only, tracking=tracking)
+    try:
+        ranked = rank_recommendations(scan, profile, pillar=pillar, application=application, theme=theme,
+                                      quick_wins_only=quick_wins_only, tracking=tracking, lens=lens)
+    except ValueError as exc:
+        return _dump({"error": str(exc)})
     return _dump({**_page(ranked, limit, offset), "profile_is_default": profile.is_default()})
+
+
+@tool(approval_mode="never_require")
+async def list_workload_lenses() -> str:
+    """Workload lenses modelled on the Azure Well-Architected workload guidance (AI, mission-critical, app
+    platform, data platform, SaaS): each with its id (for get_prioritized_recommendations), IaC rule set id (for
+    review_iac), resource types, pillar weights, and guidance link."""
+    return _dump(list_lenses())
 
 
 @tool(approval_mode="never_require")
@@ -362,14 +383,35 @@ async def get_application_report(
 
 @tool(approval_mode="never_require")
 async def get_architecture_insights(
-    limit: Annotated[int, Field(description="Maximum themes to return (1-14).")] = 8,
+    limit: Annotated[int, Field(description="Maximum themes to return (1-15).")] = 8,
 ) -> str:
     """Architecture-level view: findings grouped into cross-cutting themes (for example zone redundancy,
     network exposure, monitoring) with scope, applications, cost, typical effort, trade-offs, and goal conflicts."""
     scan, _ = await _visible_scan()
     if scan is None:
         return _no_scan()
-    return _dump(architecture_insights(scan, await _current_profile())[: max(1, min(limit, 14))])
+    return _dump(architecture_insights(scan, await _current_profile())[: max(1, min(limit, 15))])
+
+
+@tool(approval_mode="never_require")
+async def get_topology(
+    application: Annotated[str | None, Field(description="Application name; omit for the whole scanned environment.")] = None,
+    include_network: Annotated[bool, Field(description="Include subnets, VNets, NICs, NSGs, and telemetry links.")] = False,
+) -> str:
+    """Application topology from the latest scan: resources by tier (edge, compute, data, external, network,
+    monitoring) and dependency edges (configured: hosting, private endpoints, managed identity role assignments,
+    gateway backends, networking; observed: Application Insights calls with counts, failures, and p95 latency).
+    Includes topology issues computed in code with finding IDs: single points of failure shared by several
+    dependents, shared dependencies (blast radius), cross-region dependencies, and failing or slow calls."""
+    scan, tracking = await _visible_scan()
+    if scan is None:
+        return _no_scan()
+    profile = await _current_profile()
+    try:
+        view = topology_view(scan, profile, application, include_network=include_network, detail=False, tracking=tracking)
+    except KeyError:
+        return _dump({"error": f"No application named {application!r}.", "defined": [a.name for a in profile.applications]})
+    return _dump(view)
 
 
 @tool(approval_mode="never_require")
@@ -453,6 +495,7 @@ async def list_tracked_findings(
 BaselineName = Literal[
     "Azure.Default", "Azure.Pillar.Reliability", "Azure.Pillar.Security", "Azure.Pillar.CostOptimization",
     "Azure.Pillar.OperationalExcellence", "Azure.Pillar.PerformanceEfficiency", "Azure.MCSB.v1",
+    "Lens.ai", "Lens.mission_critical", "Lens.app_platform", "Lens.data", "Lens.saas",
 ]
 IAC_WAIT_S = 240
 SOURCE_LINES = 200
@@ -474,7 +517,7 @@ def _iac_view(review: IacReview, profile: Profile, pillar: str | None, limit: in
 @tool(approval_mode="never_require")
 async def review_iac(
     files: Annotated[dict[str, str], Field(description="Map of relative file path to file content, e.g. {'main.bicep': '...', 'modules/sql.bicep': '...'} or {'main.tf': '...', 'modules/net/main.tf': '...', 'terraform.tfvars': '...'}. Bicep, .bicepparam, and ARM JSON, or Terraform .tf and .tfvars (not both).")],
-    baseline: Annotated[BaselineName, Field(description="Rule set: Azure.Default (all pillars, or all Trivy checks for Terraform) or a single-pillar baseline. Azure.MCSB.v1 is Bicep/ARM only.")] = "Azure.Default",
+    baseline: Annotated[BaselineName, Field(description="Rule set: Azure.Default (all pillars, or all Trivy checks for Terraform), a single-pillar baseline, or a workload lens (Lens.ai, Lens.mission_critical, Lens.app_platform, Lens.data, Lens.saas: all checks, kept to the lens's resource types and ranked with its pillar weights). Azure.MCSB.v1 is Bicep/ARM only.")] = "Azure.Default",
     name: Annotated[str, Field(description="Short name for the review.")] = "chat",
 ) -> str:
     """Review IaC before deployment: Bicep or ARM templates with PSRule for Azure, or Terraform with Trivy's
@@ -572,8 +615,10 @@ TOOLS = [
     run_environment_scan,
     get_scan_summary,
     get_prioritized_recommendations,
+    list_workload_lenses,
     get_application_report,
     get_architecture_insights,
+    get_topology,
     list_findings,
     get_finding_details,
     get_remediation_context,

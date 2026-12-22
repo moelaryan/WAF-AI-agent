@@ -135,10 +135,14 @@ class ArmClient:
         reset = _parse_hms(headers.get("x-ms-user-quota-resets-after", "")) or 5.0
         self._graph_not_before = max(self._graph_not_before, time.monotonic() + reset)
 
-    async def resource_graph(self, query: str, subscription_ids: list[str], *, max_rows: int = 5000) -> list[dict[str, Any]]:
-        """Run an Azure Resource Graph query and follow pagination."""
+    async def resource_graph(
+        self, query: str, subscription_ids: list[str], *, max_rows: int = 5000, management_groups: list[str] | None = None
+    ) -> list[dict[str, Any]]:
+        """Run an Azure Resource Graph query and follow pagination. With management_groups, the query covers the
+        subscriptions under those groups instead of subscription_ids."""
         rows: list[dict[str, Any]] = []
         skip_token: str | None = None
+        scope: dict[str, Any] = {"managementGroups": management_groups} if management_groups else {"subscriptions": subscription_ids}
         while True:
             options: dict[str, Any] = {"resultFormat": "objectArray", "$top": 1000}
             if skip_token:
@@ -149,7 +153,7 @@ class ArmClient:
                     await asyncio.sleep(wait)
                 data = await self.post(
                     "/providers/Microsoft.ResourceGraph/resources",
-                    {"subscriptions": subscription_ids, "query": query, "options": options},
+                    {**scope, "query": query, "options": options},
                     RESOURCE_GRAPH_API,
                 )
             rows.extend(data.get("data") or [])

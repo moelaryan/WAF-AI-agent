@@ -36,6 +36,7 @@ CRITICALITY_WEIGHT = {
 
 _GUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _REGION = re.compile(r"^[a-z0-9]{2,40}$")
+_MANAGEMENT_GROUP = re.compile(r"^[A-Za-z0-9\-_.()]{1,90}$")
 
 
 def _subscriptions(values: list[str]) -> list[str]:
@@ -52,13 +53,26 @@ def _regions(values: list[str]) -> list[str]:
     return regions
 
 
+def _management_groups(values: list[str]) -> list[str]:
+    seen: dict[str, str] = {}
+    for value in (v.strip() for v in values):
+        if value:
+            seen.setdefault(value.lower(), value)
+    if invalid := [value for value in seen.values() if not _MANAGEMENT_GROUP.match(value)]:
+        raise ValueError(f"Not management group IDs (letters, digits, - _ . ( ), up to 90 characters): {invalid}")
+    return list(seen.values())
+
+
 class ScanScope(BaseModel):
-    """What scans cover. Empty subscription_ids means the deployment default (WAF_SUBSCRIPTION_IDS)."""
+    """What scans cover: subscriptions plus every subscription under the management groups. With neither,
+    scans use the deployment default (WAF_SUBSCRIPTION_IDS)."""
 
     subscription_ids: list[str] = Field(default_factory=list, max_length=100)
+    management_group_ids: list[str] = Field(default_factory=list, max_length=20)
     regions: list[str] = Field(default_factory=list, max_length=60)
 
     _check_subscriptions = field_validator("subscription_ids")(classmethod(lambda cls, v: _subscriptions(v)))
+    _check_management_groups = field_validator("management_group_ids")(classmethod(lambda cls, v: _management_groups(v)))
     _check_regions = field_validator("regions")(classmethod(lambda cls, v: _regions(v)))
 
 
@@ -140,7 +154,9 @@ class Profile(BaseModel):
             "cost_reduction_target_percent": self.cost_reduction_target_percent,
             "applications": [app.model_dump(mode="json", exclude_defaults=True) for app in self.applications],
             "scan_scope": {
-                "subscription_ids": self.scope.subscription_ids or "deployment default",
+                "subscription_ids": self.scope.subscription_ids
+                or ("none" if self.scope.management_group_ids else "deployment default"),
+                **({"management_group_ids": self.scope.management_group_ids} if self.scope.management_group_ids else {}),
                 "regions": self.scope.regions or "all",
             },
             "is_default": self.is_default(),

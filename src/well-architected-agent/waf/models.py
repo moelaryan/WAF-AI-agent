@@ -37,6 +37,7 @@ class Source(str, Enum):
     METRICS = "Azure Monitor metrics"
     IAC = "PSRule for Azure"
     IAC_TERRAFORM = "Trivy"
+    TOPOLOGY = "Topology analysis"
 
 
 class Finding(BaseModel):
@@ -91,6 +92,8 @@ class ScanResult(BaseModel):
     started_at: datetime
     completed_at: datetime
     subscription_ids: list[str]
+    # Management groups the scan covered; their subscriptions are included in subscription_ids.
+    management_group_ids: list[str] = Field(default_factory=list)
     # Regions the scan was limited to (lowercase); empty means all regions.
     regions: list[str] = Field(default_factory=list)
     resource_count: int = 0
@@ -107,6 +110,9 @@ class ScanResult(BaseModel):
     findings: list[Finding] = Field(default_factory=list)
     collectors: list[CollectorStatus] = Field(default_factory=list)
     cost: CostSummary | None = None
+    # Dependency graph from topology.to_stored: {"nodes": [{id, name, type, location, tier, ...}],
+    # "edges": [{source, target (node indexes), kind, evidence}], "notes": [...]}; empty in older scans.
+    topology: dict[str, Any] = Field(default_factory=dict)
 
 
 def make_finding_id(source: Source, rule_id: str, resource_id: str) -> str:

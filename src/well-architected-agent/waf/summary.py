@@ -67,6 +67,7 @@ def build_summary(scan: ScanResult, top_n: int = 15, profile: Profile | None = N
         "scan_id": scan.scan_id,
         "scanned_at": scan.completed_at.isoformat(timespec="seconds"),
         "subscriptions": scan.subscription_ids,
+        **({"management_groups": scan.management_group_ids} if scan.management_group_ids else {}),
         "resources_scanned": scan.resource_count,
         "resource_types_scanned": len(scan.resource_types),
         "total_findings": len(scan.findings),

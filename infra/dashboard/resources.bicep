@@ -15,6 +15,10 @@ param agentPrincipalId string
 param agentClientId string
 param authClientId string
 param allowedPrincipalId string
+@description('Comma-separated object IDs of teammates who may use the dashboard and the MCP server.')
+param allowedUserIds string = ''
+@description('Comma-separated Entra security group IDs whose members may use the dashboard and the MCP server.')
+param allowedGroupIds string = ''
 param scanSchedule string
 @description('Image deployed by azd (SERVICE_DASHBOARD_IMAGE_NAME); keeps re-provisioning from resetting the app.')
 param dashboardImage string = ''
@@ -37,6 +41,10 @@ var azureCliAppId = '04b07795-8ddb-461a-bbee-02f9e1bf7b46'
 var vscodeAppId = 'aebc6443-996d-45c2-90f0-388ff96faa56'
 // Principals allowed through dashboard sign-in: the owner (browser) and the hosted agent (API calls).
 var allowedPrincipals = filter([ allowedPrincipalId, agentPrincipalId ], id => !empty(id))
+// Teammates: users by object ID, and members of security groups (the app registration emits group claims).
+var teamUsers = filter(map(split(allowedUserIds, ','), id => toLower(trim(id))), id => !empty(id))
+var teamGroups = filter(map(split(allowedGroupIds, ','), id => toLower(trim(id))), id => !empty(id))
+var mcpUsers = filter(union([ toLower(allowedPrincipalId) ], teamUsers), id => !empty(id))
 
 resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
   name: 'id-waf-dashboard-${token}'
@@ -319,7 +327,8 @@ resource dashboard 'Microsoft.App/containerApps@2024-03-01' = {
             // Token checks for the MCP endpoint (/mcp): the tenant, the dashboard API, and who may use it.
             { name: 'WAF_TENANT_ID', value: tenant().tenantId }
             { name: 'WAF_AUTH_CLIENT_ID', value: authClientId }
-            { name: 'WAF_MCP_PRINCIPALS', value: allowedPrincipalId }
+            { name: 'WAF_MCP_PRINCIPALS', value: join(mcpUsers, ',') }
+            { name: 'WAF_MCP_GROUPS', value: join(teamGroups, ',') }
           ])
           probes: [
             { type: 'Liveness', httpGet: { path: '/healthz', port: 8000 }, periodSeconds: 30 }
@@ -358,7 +367,7 @@ resource auth 'Microsoft.App/containerApps/authConfigs@2024-03-01' = if (!empty(
             // Client apps whose access tokens are accepted: the dashboard itself, Azure CLI (local
             // development), and the hosted agent's identity. Principals further limit who may call.
             allowedApplications: filter([ authClientId, azureCliAppId, vscodeAppId, agentClientId ], id => !empty(id))
-            allowedPrincipals: { identities: allowedPrincipals }
+            allowedPrincipals: { identities: union(allowedPrincipals, teamUsers), groups: teamGroups }
           }
         }
       }

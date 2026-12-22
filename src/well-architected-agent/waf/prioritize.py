@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .applications import AppIndex, application_footprint, build_index
+from .lenses import Lens, get_lens
 from .models import PILLAR_ORDER, SEVERITY_RANK, Finding, Pillar, ScanResult, Source
 from .profile import CRITICALITY_WEIGHT, PRIORITY_WEIGHT, Application, Priority, Profile
 from .themes import THEMES_BY_ID, Theme, effects_for, effort_for, theme_for
@@ -81,12 +82,14 @@ def status_summary(findings: list[Finding], tracking: dict[str, TrackingRecord])
     return {"status": next(iter(counts)) if len(counts) == 1 else "Mixed", "status_counts": dict(counts)}
 
 
-def score_group(group: Group, scan: ScanResult, profile: Profile, tracking: dict[str, TrackingRecord] | None = None) -> dict[str, Any] | None:
+def score_group(group: Group, scan: ScanResult, profile: Profile, tracking: dict[str, TrackingRecord] | None = None,
+                lens: Lens | None = None) -> dict[str, Any] | None:
     first = group.findings[0]
     goal = profile.goal(first.pillar)
     goal_weight = PRIORITY_WEIGHT[goal.priority]
     if goal_weight == 0:
         return None
+    lens_weight = lens.weight(first.pillar) if lens else 1.0
     theme = theme_for(first)
     effects = effects_for(first, theme)
     effort, effort_basis = effort_for(first, theme)
@@ -96,11 +99,13 @@ def score_group(group: Group, scan: ScanResult, profile: Profile, tracking: dict
     breadth = 1 + min(math.log2(max(resources, 1)) / 6, 1)
     savings_factor = _savings_factor(savings, scan.cost.total if scan.cost else 0.0)
     alignment, supports, conflicts = _goal_alignment(effects, first.pillar, profile)
-    score = severity * goal_weight * group.criticality * breadth * savings_factor * EFFORT_FACTOR[effort] * alignment
+    score = severity * goal_weight * lens_weight * group.criticality * breadth * savings_factor * EFFORT_FACTOR[effort] * alignment
     impact = _impact(severity, group.criticality, breadth, savings_factor)
 
     why = [f"{['Low', 'Medium', 'High'][severity - 1]} severity from {first.source.value}"]
     why.append(f"{first.pillar.value} goal priority: {goal.priority.value}" + (f" ({goal.objective})" if goal.objective else ""))
+    if lens and (lens_reason := lens.reason(first.pillar)):
+        why.append(lens_reason)
     apps_by_criticality = sorted(group.apps.values(), key=lambda app: -CRITICALITY_WEIGHT[app.criticality])
     if len(apps_by_criticality) > 2:
         top = apps_by_criticality[0]
@@ -177,9 +182,15 @@ def rank_recommendations(
     quick_wins_only: bool = False,
     index: AppIndex | None = None,
     tracking: dict[str, TrackingRecord] | None = None,
+    lens: str | Lens | None = None,
 ) -> list[dict[str, Any]]:
+    """Rank grouped findings; a workload lens (id or Lens) keeps its resource types and weights its pillars.
+    Unknown lens ids raise ValueError."""
+    lens = get_lens(lens)
     index = index or build_index(scan, profile)
     findings = scan.findings
+    if lens:
+        findings = [f for f in findings if lens.matches(f.resource_type, f.rule_id)]
     if pillar:
         findings = [f for f in findings if f.pillar.value.lower() == pillar.lower()]
     if application:
@@ -187,7 +198,7 @@ def rank_recommendations(
         findings = [f for f in findings if app and app in index.apps_for(f.resource_id, f.resource_group)]
     if theme:
         findings = [f for f in findings if theme.lower() in (theme_for(f).id, theme_for(f).name.lower())]
-    ranked = [item for group in build_groups(scan, index, findings) if (item := score_group(group, scan, profile, tracking))]
+    ranked = [item for group in build_groups(scan, index, findings) if (item := score_group(group, scan, profile, tracking, lens))]
     if quick_wins_only:
         ranked = [item for item in ranked if item["quick_win"]]
     ranked.sort(key=lambda item: (-item["score"], -item.get("monthly_savings", 0), item["recommendation"]))

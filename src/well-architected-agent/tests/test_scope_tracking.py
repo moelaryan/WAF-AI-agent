@@ -1,11 +1,13 @@
 import asyncio
+import os
 import tempfile
 import unittest
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 from tests.test_prioritize import SUB, finding, rid, scan_with
-from waf import access, store
+from waf import access, config, store
 from waf.applications import AppIndex, application_footprint
 from waf.arm import ArmError
 from waf.collectors.inventory import Inventory
@@ -131,18 +133,34 @@ class CostTests(unittest.TestCase):
 
 
 class FakeAccessArm:
-    def __init__(self, roles_by_principal, denied=()):
+    def __init__(self, roles_by_principal, denied=(), groups=None):
         self.roles, self.denied = roles_by_principal, set(denied)
+        # Management group ID -> (display name, ancestor IDs nearest first, subscription IDs); None = not readable.
+        self.groups = groups or {}
 
     async def get(self, url, api_version=None):
         if url.startswith("/subscriptions?"):
             return {"value": [{"subscriptionId": SUB.upper(), "displayName": "Demo", "state": "Enabled"}]}
-        sub = url.split("/")[2]
-        if sub in self.denied:
-            raise ArmError(403, "denied")
+        if url.startswith("/providers/Microsoft.Management/managementGroups?"):
+            return {"value": [{"name": mg, "properties": {"displayName": g[0]}} for mg, g in self.groups.items() if g]}
+        if url.startswith("/providers/Microsoft.Management/managementGroups/"):
+            mg = url.split("/")[4].split("?")[0]
+            if not self.groups.get(mg):
+                raise ArmError(403, "denied")
+            name, ancestors, _ = self.groups[mg]
+            if "roleAssignments" not in url:
+                return {"properties": {"displayName": name, "path": [{"name": a} for a in reversed(ancestors)]}}
+        else:
+            sub = url.split("/")[2]
+            if sub in self.denied:
+                raise ArmError(403, "denied")
         principal = url.split("principalId eq '")[1].rstrip("'")
         return {"value": [{"properties": {"roleDefinitionId": f"/providers/x/roleDefinitions/{r}", "scope": scope}}
                           for r, scope in self.roles.get(principal, [])]}
+
+    async def resource_graph(self, query, subscription_ids, management_groups=None, **_):
+        [mg] = management_groups
+        return [{"subscriptionId": s, "name": s} for s in self.groups[mg][2]]
 
 
 class AccessTests(unittest.TestCase):
@@ -169,6 +187,39 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(len(result["commands"]), 6)
         self.assertFalse(result["ready"])
         self.assertEqual(access.missing_roles({"8e3af657-a8ff-443c-a75c-2fe8c4bcb635"}), [])
+
+    def test_management_group_access(self):
+        mg_path = "/providers/Microsoft.Management/managementGroups"
+        arm = FakeAccessArm({
+            # Reader, Security Reader, Cost Management Reader on an ancestor group cover the child group.
+            "dash": [(r, f"{mg_path}/Contoso") for r in access.SCAN_ROLES],
+            # Roles on a group below the checked one don't cover it.
+            "agent": [(self.READER, f"{mg_path}/prod"), (self.SECURITY, f"{mg_path}/platform")],
+        }, groups={"platform": ("Platform", ["contoso"], [SUB]), "prod": None})
+        result = asyncio.run(access.check_management_group(arm, "platform", {"dashboard": "dash", "agent": "agent"}))
+        self.assertEqual(result["name"], "Platform")
+        self.assertEqual(result["subscriptions"], [{"subscription_id": SUB, "name": SUB}])
+        self.assertEqual(result["identities"]["dashboard"]["status"], "ready")
+        self.assertEqual(result["identities"]["agent"]["missing"], ["Reader", "Cost Management Reader"])
+        self.assertTrue(all(c.endswith(f"--scope {mg_path}/platform") for c in result["commands"]))
+
+        hidden = asyncio.run(access.check_management_group(arm, "prod", {"dashboard": "dash", "agent": "agent"}))
+        self.assertEqual(hidden["identities"]["dashboard"]["status"], "no access")
+        self.assertEqual(len(hidden["commands"]), 6)
+
+        report = asyncio.run(access.scope_report(arm, [SUB], {"dashboard": "dash", "agent": "agent"}, ["platform"]))
+        self.assertEqual([g["management_group_id"] for g in report["management_groups"]], ["platform"])
+        self.assertEqual(report["available_management_groups"], [{"management_group_id": "platform", "name": "Platform"}])
+
+    def test_management_group_scope(self):
+        scope = ScanScope(management_group_ids=["Contoso", "contoso", "prod-(eu).1"])
+        self.assertEqual(scope.management_group_ids, ["Contoso", "prod-(eu).1"])
+        with self.assertRaises(ValueError):
+            ScanScope(management_group_ids=["contoso/../x"])
+        with mock.patch.dict(os.environ, {"WAF_SUBSCRIPTION_IDS": SUB}):
+            # Selecting only management groups replaces the deployment default instead of adding to it.
+            self.assertEqual(config.scan_scope(Profile(scope=scope))[0], [])
+            self.assertEqual(config.scan_scope(Profile())[0], [SUB])
 
 
 if __name__ == "__main__":

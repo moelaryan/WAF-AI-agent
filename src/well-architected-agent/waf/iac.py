@@ -27,10 +27,13 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from .lenses import LENSES, lens_for_baseline
 from .models import PILLAR_ORDER, Finding, Pillar, ScanResult, Severity, Source, make_finding_id
 from .prioritize import rank_recommendations
 from .profile import Profile
 
+# Workload lenses run the full rule set (Azure.Default, or every Trivy check), then keep the lens's resource types.
+LENS_BASELINES = {lens.baseline: f"{lens.name} lens" for lens in LENSES}
 BASELINES = {
     "Azure.Default": "All pillars (PSRule Azure.Default)",
     "Azure.Pillar.Reliability": "Reliability",
@@ -38,6 +41,7 @@ BASELINES = {
     "Azure.Pillar.CostOptimization": "Cost Optimization",
     "Azure.Pillar.OperationalExcellence": "Operational Excellence",
     "Azure.Pillar.PerformanceEfficiency": "Performance Efficiency",
+    **LENS_BASELINES,
     "Azure.MCSB.v1": "Microsoft cloud security benchmark",
 }
 BASELINE_PILLARS = {
@@ -48,7 +52,8 @@ BASELINE_PILLARS = {
     "Azure.Pillar.PerformanceEfficiency": Pillar.PERFORMANCE,
 }
 # Terraform reviews run every Trivy Azure check, then keep the pillar picked (mapped in terraform.py).
-TERRAFORM_BASELINES = {"Azure.Default": "All Azure checks (Trivy)", **{k: v for k, v in BASELINES.items() if k in BASELINE_PILLARS}}
+TERRAFORM_BASELINES = {"Azure.Default": "All Azure checks (Trivy)",
+                       **{k: v for k, v in BASELINES.items() if k in BASELINE_PILLARS or k in LENS_BASELINES}}
 BICEP, TERRAFORM = "bicep", "terraform"
 IAC_EXTENSIONS = (".bicep", ".bicepparam", ".json", ".tf", ".tfvars")
 # Uploaded Bicep configuration could redirect module registries or credentials, so it's ignored.
@@ -252,8 +257,26 @@ def check_baseline(language: str, baseline: str) -> None:
         return
     if language == TERRAFORM and baseline in BASELINES:
         raise IacError(f"The {BASELINES[baseline]} rule set is only available for Bicep and ARM; "
-                       "choose all checks or a single pillar for Terraform.")
+                       "choose all checks, a single pillar, or a workload lens for Terraform.")
     raise IacError(f"Unknown rule set {baseline!r}. Use one of: {', '.join(baselines_for(language))}.")
+
+
+def psrule_baseline(baseline: str) -> str:
+    """The PSRule baseline to run: workload lenses run Azure.Default and filter the results afterwards."""
+    return "Azure.Default" if lens_for_baseline(baseline) else baseline
+
+
+def apply_lens(review: IacReview) -> IacReview:
+    """Keep the failed checks and resources on the review's workload lens resource types (no-op for other rule sets)."""
+    lens = lens_for_baseline(review.baseline)
+    if lens is None or lens.all_types or review.status != "completed":
+        return review
+    total = len(review.failures)
+    review.failures = [f for f in review.failures if lens.matches(f.resource_type, f.rule)]
+    review.resources = [r for r in review.resources if lens.matches(r.type)]
+    review.notes.append(f"{lens.name} lens: kept {len(review.failures)} of {total} failed checks, on the resource types the "
+                        "lens covers; the passed-check count covers every resource.")
+    return review
 
 
 def _references(text: str) -> list[str]:
@@ -474,7 +497,7 @@ def analyze(
     if language == TERRAFORM:
         from . import terraform
 
-        return terraform.analyze(files, name, baseline, review_id, timeout)
+        return apply_lens(terraform.analyze(files, name, baseline, review_id, timeout))
     validate_references(files)
     started = time.perf_counter()
     review = IacReview(
@@ -520,7 +543,7 @@ def analyze(
             return _finish(review, started, error="None of the templates compiled.")
 
         output = root / "psrule.json"
-        process = _run([pwsh, "-NoProfile", "-NonInteractive", "-File", str(PSRULE_SCRIPT), "-Baseline", baseline,
+        process = _run([pwsh, "-NoProfile", "-NonInteractive", "-File", str(PSRULE_SCRIPT), "-Baseline", psrule_baseline(baseline),
                         "-OutputPath", str(output)], build, env, timeout)
         if process.returncode != 0 or not output.exists():
             detail = _clean_message((process.stderr or process.stdout or "")[-800:])
@@ -530,7 +553,7 @@ def analyze(
     review.tools.update({k: v for k, v in (data.get("meta") or {}).items() if v})
     review.errors = [_clean_message(message) for message in data.get("errors") or []][:20]
     _collect(review, data.get("results") or [], templates, build_map)
-    return _finish(review, started)
+    return apply_lens(_finish(review, started))
 
 
 def _compile(entry, files, src, build, stem, bicep, env, timeout) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -658,7 +681,8 @@ def review_summary(review: IacReview, profile: Profile) -> dict[str, Any]:
     by_rule: dict[str, list[Finding]] = {}
     for finding in findings:
         by_rule.setdefault(finding.rule_id, []).append(finding)
-    ranked = rank_recommendations(pseudo, profile)
+    lens = lens_for_baseline(review.baseline)
+    ranked = rank_recommendations(pseudo, profile, lens=lens)
     for item in ranked:
         item["rule"] = item["rule_id"]
         item["docs_url"] = next((f.learn_more_url for f in by_rule.get(item["rule_id"], []) if f.learn_more_url), "")
@@ -674,6 +698,7 @@ def review_summary(review: IacReview, profile: Profile) -> dict[str, Any]:
     return {
         **review_index_entry(review),
         "lens": baselines_for(review.language).get(review.baseline, review.baseline),
+        "workload_lens": lens.describe() if lens else None,
         "completed_at": review.completed_at.isoformat() if review.completed_at else None,
         "duration_s": review.duration_s,
         "tools": review.tools,

@@ -25,6 +25,10 @@ param agentClientId string = ''
 param authClientId string = ''
 @description('Object ID of the user allowed to sign in to the dashboard (and call its API for local development).')
 param allowedPrincipalId string = ''
+@description('Comma-separated object IDs of teammates who may use the dashboard and the MCP server.')
+param allowedUserIds string = ''
+@description('Comma-separated Entra security group IDs whose members may use the dashboard and the MCP server.')
+param allowedGroupIds string = ''
 @description('Daily scan schedule (UTC cron).')
 param scanSchedule string = '0 6 * * *'
 @description('Image deployed by azd; empty before the first deploy.')
@@ -58,6 +62,8 @@ module resources 'resources.bicep' = {
     agentClientId: agentClientId
     authClientId: authClientId
     allowedPrincipalId: allowedPrincipalId
+    allowedUserIds: allowedUserIds
+    allowedGroupIds: allowedGroupIds
     scanSchedule: scanSchedule
     dashboardImage: dashboardImage
   }

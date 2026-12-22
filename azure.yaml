@@ -8,6 +8,10 @@ infra:
         - name: dashboard
           path: ./infra/dashboard
           provider: bicep
+          # Reads the Foundry layer's outputs (resource group, account, workspace); azd can't infer this from the
+          # Foundry extension provider, so a fresh `azd up` would otherwise validate these inputs too early.
+          dependsOn:
+            - foundry
 hooks:
     preprovision:
         shell: pwsh
@@ -15,6 +19,9 @@ hooks:
     postprovision:
         shell: pwsh
         run: ./scripts/configure-dashboard-auth.ps1
+    postdeploy:
+        shell: pwsh
+        run: ./scripts/finish-first-deploy.ps1
 name: well-architected-agent
 requiredVersions:
     azd: '>=1.27.1'

@@ -1,6 +1,9 @@
-# azd preprovision hook: create the Entra app registration used for dashboard sign-in (once per
-# environment) and record who may sign in. Uses OpenID Connect ID tokens only, so no client secret.
+# azd preprovision hook: run the preflight checks, then create the Entra app registration used for dashboard
+# sign-in (once per environment) and record who may sign in. Uses OpenID Connect ID tokens only, so no client secret.
 $ErrorActionPreference = 'Stop'
+
+& (Join-Path $PSScriptRoot 'preflight.ps1')
+if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
 function Get-AzdValue([string]$name) {
     $line = azd env get-values | Where-Object { $_ -like "$name=*" } | Select-Object -First 1
@@ -40,7 +43,7 @@ $scope = $app.api.oauth2PermissionScopes | Where-Object { $_.value -eq 'user_imp
 $scopeId = if ($scope) { $scope.id } else { [guid]::NewGuid().ToString() }
 $patch = Join-Path ([IO.Path]::GetTempPath()) "waf-app-$([guid]::NewGuid()).json"
 try {
-    @{
+    $body = @{
         # Keep other identifier URIs, such as the MCP URL that the postprovision hook adds.
         identifierUris = @(@("api://$clientId") + @($app.identifierUris | Where-Object { $_ -and $_ -ne "api://$clientId" }))
         api = @{
@@ -53,7 +56,10 @@ try {
                 userConsentDescription = 'Read and update Well-Architected scans, goals, and remediation.'
             })
         }
-    } | ConvertTo-Json -Depth 6 | Set-Content $patch
+    }
+    # Sign-in and MCP tokens list the user's security groups only when teammate groups are configured.
+    if (Get-AzdValue 'WAF_ALLOWED_GROUP_IDS') { $body.groupMembershipClaims = 'SecurityGroup' }
+    $body | ConvertTo-Json -Depth 6 | Set-Content $patch
     az rest --method PATCH --uri "https://graph.microsoft.com/v1.0/applications/$($app.id)" --headers 'Content-Type=application/json' --body "@$patch" | Out-Null
     # Pre-authorize Azure CLI (local runs) and Visual Studio Code (GitHub Copilot's MCP sign-in) for the
     # dashboard API scope, so neither prompts for consent.

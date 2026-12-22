@@ -112,6 +112,14 @@ class DashboardTests(DashboardCase):
         self.assertEqual(self.client.get("/api/recommendations/detail", params={"source": "x", "rule_id": "y"}).status_code, 404)
         self.assertEqual(self.client.get("/api/findings/F-000000000001").json()["resource_name"], "st1")
 
+    def test_recommendations_lens_filter(self):
+        data = self.client.get("/api/recommendations", params={"lens": "mission_critical"}).json()
+        self.assertEqual(data["lens"]["name"], "Mission-critical")
+        self.assertIn("Mission-critical lens: Reliability weighted x1.5", data["items"][0]["why"])
+        self.assertEqual(self.client.get("/api/recommendations", params={"lens": "app_platform"}).json()["items"], [])
+        self.assertEqual(self.client.get("/api/recommendations", params={"lens": "nope"}).status_code, 422)
+        self.assertIn("Lens.ai", {lens["baseline"] for lens in self.client.get("/api/lenses").json()})
+
     def test_profile_round_trip_reranks(self):
         profile = self.client.get("/api/profile").json()
         self.assertEqual(profile["resource_groups"], ["rg-shop"])
@@ -241,7 +249,7 @@ class ScopeAndTrackingRouteTests(DashboardCase):
 
     def test_scope_saved_separately_from_goals(self):
         self.assertEqual(self.client.put("/api/scope", json={"subscription_ids": ["nope"]}, headers=HEADERS).status_code, 422)
-        scope = {"subscription_ids": [SUB], "regions": ["eastus2"]}
+        scope = {"subscription_ids": [SUB], "management_group_ids": [], "regions": ["eastus2"]}
         self.assertEqual(self.client.put("/api/scope", json=scope, headers=HEADERS).json()["scope"], scope)
         payload = self.client.get("/api/profile").json()["profile"]
         payload.pop("scope")
@@ -253,14 +261,22 @@ class ScopeAndTrackingRouteTests(DashboardCase):
         self.client.put("/api/scope", json=scope, headers=HEADERS)
         started = asyncio.Event()
 
-        async def fake_scan(subscriptions, regions):
-            self.seen = (subscriptions, regions)
+        async def fake_scan(subscriptions, regions, management_groups=None):
+            self.seen = (subscriptions, regions, management_groups)
+            dashboard.state.scan_status = {"running": False}
             started.set()
 
         with mock.patch.object(dashboard, "_scan", fake_scan):
             status = self.client.post("/api/scan", headers=HEADERS).json()
         self.assertEqual((status["subscriptions"], status["regions"]), (1, ["westus"]))
-        self.assertEqual(self.seen, (scope["subscription_ids"], ["westus"]))
+        self.assertEqual(self.seen, (scope["subscription_ids"], ["westus"], []))
+
+        # Only a management group: the deployment default isn't added, and the group is resolved at scan time.
+        self.client.put("/api/scope", json={"management_group_ids": ["contoso"]}, headers=HEADERS)
+        with mock.patch.object(dashboard, "_scan", fake_scan), mock.patch.dict(os.environ, {"WAF_SUBSCRIPTION_IDS": SUB}):
+            status = self.client.post("/api/scan", headers=HEADERS).json()
+        self.assertEqual(status["management_groups"], ["contoso"])
+        self.assertEqual(self.seen, ([], [], ["contoso"]))
 
 
 class IacRouteTests(DashboardCase):
@@ -383,6 +399,9 @@ class McpTests(DashboardCase):
         self.assertEqual(self.client.get("/api/tracking").json()["by_status"], {"In progress": 1})
         missing = self.call_tool("get_finding_details", {"finding_id": "F-nope"})
         self.assertTrue(missing["isError"])
+        lensed = self.call_tool("get_prioritized_recommendations", {"lens": "data"})["structuredContent"]
+        self.assertEqual((lensed["lens"]["id"], lensed["total"]), ("data", 1))
+        self.assertEqual(len(self.call_tool("list_lenses")["structuredContent"]["result"]), 5)
 
     def token(self, key, **overrides):
         import jwt
@@ -422,12 +441,60 @@ class McpTests(DashboardCase):
             self.assertEqual(self.rpc("tools/list", headers=bearer(self.token(key, scp="other"))).status_code, 403)
             self.assertEqual(self.rpc("tools/list", headers=bearer(self.token(key, azp="44444444-4444-4444-4444-444444444444"))).status_code, 403)
             self.assertEqual(self.rpc("tools/list", headers=bearer(self.token(key, oid="55555555-5555-5555-5555-555555555555"))).status_code, 403)
+            # Members of an allowed group get in; others, and tokens too large to list groups, don't.
+            teammate = "55555555-5555-5555-5555-555555555555"
+            with mock.patch.dict(os.environ, {"WAF_MCP_GROUPS": "66666666-6666-6666-6666-666666666666"}):
+                self.assertEqual(self.rpc("tools/list", headers=bearer(self.token(key, oid=teammate, groups=["66666666-6666-6666-6666-666666666666"]))).status_code, 200)
+                self.assertEqual(self.rpc("tools/list", headers=bearer(self.token(key, oid=teammate, groups=["77777777-7777-7777-7777-777777777777"]))).status_code, 403)
+                overage = self.rpc("tools/list", headers=bearer(self.token(key, oid=teammate, _claim_names={"groups": "src1"})))
+                self.assertEqual(overage.status_code, 403)
+                self.assertIn("too many groups", overage.json()["detail"])
+                self.assertEqual(self.rpc("tools/list", headers=bearer(self.token(key))).status_code, 200)
 
             result = self.call_tool("set_finding_status", {"status": "Dismissed", "finding_ids": ["F-000000000002"], "reason": "Test data"},
                                     headers=bearer(self.token(key)))
             self.assertEqual(result["structuredContent"]["updated"], 1)
         record = asyncio.run(dashboard.state.store.load_tracking())["F-000000000002"]
         self.assertEqual(record.updated_by, "me@contoso.com (MCP)")
+
+
+class TopologyTests(DashboardCase):
+    MCP_HEADERS, rpc, call_tool = McpTests.MCP_HEADERS, McpTests.rpc, McpTests.call_tool
+
+    def save_topology_scan(self):
+        from waf.profile import Application
+        from waf.topology import Graph, analyze, to_stored
+
+        rid = lambda group, kind, name: f"/subscriptions/{SUB}/resourcegroups/{group}/providers/{kind}/{name}"  # noqa: E731
+        plan = rid("rg-shop", "microsoft.web/serverfarms", "plan")
+        graph = Graph()
+        for name in ("web", "api"):
+            graph.add_edge(rid("rg-shop", "microsoft.web/sites", name), plan, "hosted-on")
+        graph.add_edge(rid("rg-shop", "microsoft.web/sites", "api"), rid("rg-data", "microsoft.sql/servers", "sql"), "observed-call",
+                       {"calls": 400, "failures": 100, "failure_rate": 0.25, "p95_ms": 30})
+        graph.nodes[plan].props = {"skuTier": "PremiumV3", "capacity": 1}
+        scan = sample_scan()
+        scan.findings += analyze(graph)
+        scan.topology = to_stored(graph)
+        asyncio.run(dashboard.state.store.save_scan(scan))
+        asyncio.run(dashboard.state.store.save_profile(Profile(applications=[Application(name="Shop", resource_groups=["rg-shop"])])))
+        dashboard.state.latest = None
+
+    def test_route_and_mcp_tool(self):
+        self.assertFalse(self.client.get("/api/topology").json()["available"])  # scans from before topology
+        self.save_topology_scan()
+        data = self.client.get("/api/topology", params={"application": "shop"}).json()
+        self.assertEqual((data["application"], data["counts"]["nodes"], data["counts"]["edges"]), ("Shop", 4, 3))
+        self.assertEqual(len(data["issues"]["single_points_of_failure"]), 1)
+        self.assertEqual(len(data["issues"]["failing_calls"]), 1)
+        self.assertTrue(next(e for e in data["edges"] if e["kind"] == "observed-call")["failing"])
+        self.assertEqual(self.client.get("/api/topology", params={"application": "nope"}).status_code, 404)
+        names = {t["name"] for t in self.rpc("tools/list").json()["result"]["tools"]}
+        self.assertIn("get_topology", names)
+        result = self.call_tool("get_topology", {"application": "Shop"})["structuredContent"]
+        self.assertIn("web → plan (hosted-on)", result["edges"])
+        self.assertNotIn("nodes", result)  # compact summary for models
+        self.assertTrue(self.call_tool("get_topology", {"application": "nope"})["isError"])
 
 
 class RenderTests(unittest.TestCase):

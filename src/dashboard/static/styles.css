@@ -156,3 +156,50 @@ details summary { cursor: pointer; color: var(--muted); }
 .badge.status.resolved { color: var(--good); border-color: #b7deb7; background: #f1faf1; }
 .badge.status.mixed { color: var(--muted); }
 [hidden] { display: none !important; }
+
+/* Topology */
+.topo-layout { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 16px; align-items: start; margin-bottom: 16px; }
+@media (max-width: 1100px) { .topo-layout { grid-template-columns: 1fr; } }
+.topo-canvas { overflow: auto; max-height: 75vh; padding: 8px; }
+.topo-details { position: sticky; top: 76px; max-height: 75vh; overflow-y: auto; }
+.topo-details ul.plain { padding-left: 0; list-style: none; }
+.code-id { word-break: break-all; font-family: "Cascadia Code", Consolas, monospace; }
+.topology-svg { display: block; font-family: inherit; }
+.topo-band { fill: #f7f9fb; stroke: var(--line); }
+.topo-band-label { font-size: 12px; font-weight: 600; fill: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
+.topo-node { cursor: pointer; outline: none; }
+.topo-node rect { fill: #fff; stroke: #b8c0ca; stroke-width: 1.2; }
+.topo-node.tier-edge rect { fill: #f3effd; stroke: #a58bd9; }
+.topo-node.tier-compute rect { fill: #eaf3fc; stroke: #7aa7d6; }
+.topo-node.tier-data rect { fill: #ecf7ec; stroke: #79b679; }
+.topo-node.tier-external rect { fill: #f4f4f4; stroke: #a0a7b0; stroke-dasharray: 4 3; }
+.topo-node.tier-network rect { fill: #f5f6f8; stroke: #c3c9d0; }
+.topo-node.tier-monitoring rect { fill: #fff8ec; stroke: #d6b16a; }
+.topo-node.spof rect { stroke: var(--high); stroke-width: 2; stroke-dasharray: 6 3; }
+.topo-node.outside { opacity: 0.7; }
+.topo-node:hover rect, .topo-node:focus rect { stroke-width: 2.5; }
+.topo-node.selected rect { stroke: var(--brand); stroke-width: 3; stroke-dasharray: none; }
+.topo-name { font-size: 13px; font-weight: 600; fill: var(--ink); }
+.topo-type { font-size: 11px; fill: var(--muted); }
+.topo-count circle { fill: var(--high); }
+.topo-count text { font-size: 10px; font-weight: 700; fill: #fff; text-anchor: middle; }
+.topo-edge { fill: none; stroke: #8f99a5; stroke-width: 1.4; }
+.topo-edge.observed { stroke: var(--brand); stroke-width: 2; stroke-dasharray: 6 4; }
+.topo-edge.failing { stroke: var(--high); stroke-width: 2.6; }
+.topo-edge.network { stroke: #c9d0d8; stroke-width: 1; }
+.topo-arrow.config { fill: #8f99a5; }
+.topo-arrow.observed { fill: var(--brand); }
+.topo-arrow.failing { fill: var(--high); }
+.topo-arrow.network { fill: #c9d0d8; }
+.topology-svg.has-selection .topo-node:not(.related) { opacity: 0.3; }
+.topology-svg.has-selection .topo-edge:not(.related) { opacity: 0.12; }
+.topology-svg.has-selection .topo-edge.related { stroke-width: 2.8; }
+.topo-legend { margin-bottom: 8px; color: var(--muted); }
+.topo-legend .swatch { display: inline-block; width: 22px; height: 0; border-top: 2px solid #8f99a5; margin-left: 8px; }
+.topo-legend .swatch.observed { border-top: 2px dashed var(--brand); }
+.topo-legend .swatch.failing { border-top: 3px solid var(--high); }
+.topo-legend .swatch.network { border-top: 1px solid #c9d0d8; }
+.topo-legend .swatch.spof { height: 12px; width: 18px; border: 2px dashed var(--high); border-radius: 3px; }
+.topo-legend .swatch.outside { height: 12px; width: 18px; border: 1px solid #b8c0ca; border-radius: 3px; opacity: 0.6; }
+.topo-issues { padding-left: 0; list-style: none; }
+.topo-issues li { border-top: 1px solid var(--line); padding-top: 8px; }

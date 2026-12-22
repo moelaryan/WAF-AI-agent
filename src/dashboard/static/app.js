@@ -207,6 +207,7 @@ async function renderOverview() {
     data.tracking.review_due.length ? ` · ${data.tracking.review_due.length} accepted risks due for review` : "",
     " ", h("a", { href: "#/tracking" }, "View tracking")) : null;
   const scope = `Scan of ${s.subscriptions.length} subscription${s.subscriptions.length === 1 ? "" : "s"}`
+    + (s.management_groups && s.management_groups.length ? ` (including management group${s.management_groups.length === 1 ? "" : "s"} ${s.management_groups.join(", ")})` : "")
     + (s.regions && s.regions.length ? ` in ${s.regions.join(", ")}` : "") + ", ranked against your goals.";
 
   setView(
@@ -236,24 +237,25 @@ function costTargetKpi(target) {
 
 // ---------- recommendations ----------
 
-const filters = { pillar: "", application: "", theme: "", quick_wins: false, include_suppressed: false };
+const filters = { pillar: "", application: "", theme: "", lens: "", quick_wins: false, include_suppressed: false };
 const STATUSES = ["In progress", "Fixed", "Accepted risk", "Dismissed", "Open"];
 const statusBadge = (status) => (!status || status === "Open") ? null : h("span", { class: `badge status ${slug(status)}` }, status);
 
 async function renderRecommendations() {
   const params = new URLSearchParams();
   for (const [key, value] of Object.entries(filters)) if (value) params.set(key, value);
-  const [data, profile, themes] = await Promise.all([
-    api(`/api/recommendations?${params}`), api("/api/profile"), api("/api/architecture").catch(() => []),
+  const [data, profile, themes, lenses] = await Promise.all([
+    api(`/api/recommendations?${params}`), api("/api/profile"), api("/api/architecture").catch(() => []), api("/api/lenses").catch(() => []),
   ]);
-  const select = (key, label, options) => h("div", { class: "field" }, h("label", { for: `f-${key}` }, label),
+  const select = (key, label, options, any = "All") => h("div", { class: "field" }, h("label", { for: `f-${key}` }, label),
     h("select", { id: `f-${key}`, onchange: (e) => { filters[key] = e.target.value; route(); } },
-      h("option", { value: "" }, "All"),
+      h("option", { value: "" }, any),
       options.map(([value, text]) => h("option", { value, selected: filters[key] === value }, text))));
   const filterBar = h("div", { class: "filters" },
     select("pillar", "Pillar", PILLARS.map((p) => [p, p])),
     select("application", "Application", profile.profile.applications.map((a) => [a.name, a.name])),
     select("theme", "Theme", themes.map((t) => [t.theme_id, t.theme])),
+    select("lens", "Workload lens", lenses.map((l) => [l.id, l.name]), "None"),
     h("label", { class: "row" }, h("input", { type: "checkbox", checked: filters.quick_wins, onchange: (e) => { filters.quick_wins = e.target.checked; route(); } }), "Quick wins only"),
     h("label", { class: "row" }, h("input", { type: "checkbox", checked: filters.include_suppressed, onchange: (e) => { filters.include_suppressed = e.target.checked; route(); } }), "Show accepted and dismissed"));
 
@@ -279,9 +281,18 @@ async function renderRecommendations() {
     h("p", { class: "muted" }, "Grouped across resources and ranked by severity, your goal priorities, application criticality, breadth, savings, and effort.",
       data.hidden_findings ? ` ${data.hidden_findings} findings marked accepted risk or dismissed are hidden.` : ""),
     filterBar,
+    data.lens ? lensNote(data.lens) : null,
     h("div", { class: "panel" }, data.items.length ? h("table", {},
       h("thead", {}, h("tr", {}, ["#", "Recommendation", "Pillar", "Severity", "Score", "Impact / effort", "Resources", "Savings", "Applications", "Goal conflict"].map((t) => h("th", {}, t)))),
       h("tbody", {}, rows)) : h("p", { class: "muted" }, "No recommendations match these filters.")));
+}
+
+function lensNote(lens) {
+  const weights = Object.entries(lens.pillar_weights || {}).map(([pillar, weight]) => `${pillar} x${weight}`).join(", ");
+  return h("div", { class: "callout info small" },
+    h("strong", {}, `${lens.name} lens: `), lens.description,
+    weights ? ` Pillar weights: ${weights}.` : "", " ",
+    h("a", { href: lens.guidance_url, target: "_blank", rel: "noopener noreferrer" }, "Well-Architected guidance"));
 }
 
 async function renderRecommendation(source, ruleId) {
@@ -452,6 +463,261 @@ async function renderArchitecture() {
     h("div", { class: "grid cards" }, cards));
 }
 
+// ---------- topology ----------
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+const TOPO_TIERS = [["edge", "Edge"], ["compute", "Compute"], ["data", "Data & services"], ["external", "External"],
+  ["network", "Network"], ["monitoring", "Monitoring"], ["other", "Other"]];
+const TOPO_ISSUES = [["single_points_of_failure", "Single points of failure"], ["shared_dependencies", "Shared dependencies"],
+  ["cross_region", "Cross-region dependencies"], ["failing_calls", "Failing calls"], ["slow_calls", "Slow calls"]];
+const TOPO_NETWORK_KINDS = new Set(["in-subnet", "part-of", "peered-with", "nsg", "network-interface", "public-ip", "private-link", "vnet-integration", "telemetry"]);
+const TOPO = { w: 180, h: 46, gx: 24, gy: 44, top: 44, left: 132, perRow: 7 };
+const topoState = { application: "", network: false };
+
+function svg(tag, attrs, ...children) {
+  const el = document.createElementNS(SVG_NS, tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (value !== null && value !== undefined && value !== false) el.setAttribute(key, value);
+  }
+  for (const child of children.flat()) {
+    if (child === null || child === undefined || child === false) continue;
+    el.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
+  return el;
+}
+
+const clip = (text, length) => (text.length > length ? `${text.slice(0, length - 1)}…` : text);
+
+function edgeClass(edge) {
+  if (edge.kind === "observed-call") return edge.failing ? "observed failing" : "observed";
+  return TOPO_NETWORK_KINDS.has(edge.kind) ? "network" : "config";
+}
+
+function edgeSummary(edge) {
+  const ev = edge.evidence || {};
+  if (edge.kind === "observed-call") {
+    return `${ev.calls} calls, ${ev.failures} failed (${((ev.failure_rate || 0) * 100).toFixed(1)}%), p95 ${ev.p95_ms} ms over ${ev.days || 7} days`;
+  }
+  if (edge.kind === "rbac-access") return [ev.role, ev.via].filter(Boolean).join(" via ");
+  if (edge.kind === "routes-to") return ev.address || "";
+  return "";
+}
+
+// Rows by tier (wrapped at TOPO.perRow), with nodes ordered by the average position of their neighbors to reduce crossings.
+// Resources that others are hosted on (App Service plans, Container Apps environments, SQL servers) get their own row below.
+function layoutTopology(nodes, edges) {
+  const hosts = new Set(edges.filter((e) => e.kind === "hosted-on").map((e) => e.target));
+  const rows = [];
+  for (const [tier, label] of TOPO_TIERS) {
+    const groups = [[nodes.filter((n) => n.tier === tier && !hosts.has(n.id)), label],
+      [nodes.filter((n) => n.tier === tier && hosts.has(n.id)), tier === "compute" ? "Hosting" : ""]];
+    let first = true;
+    for (const [items, groupLabel] of groups) {
+      for (let i = 0; i < items.length; i += TOPO.perRow) {
+        rows.push({ tier, label: i === 0 && (first || groupLabel) ? (groupLabel || label) : "", items: items.slice(i, i + TOPO.perRow) });
+        first = false;
+      }
+    }
+  }
+  const neighbors = new Map(nodes.map((n) => [n.id, []]));
+  for (const e of edges) {
+    if (neighbors.has(e.source) && neighbors.has(e.target)) {
+      neighbors.get(e.source).push(e.target);
+      neighbors.get(e.target).push(e.source);
+    }
+  }
+  const pos = new Map();
+  const place = () => rows.forEach((row, r) => row.items.forEach((n, i) => {
+    pos.set(n.id, { x: TOPO.left + i * (TOPO.w + TOPO.gx), y: TOPO.top + r * (TOPO.h + TOPO.gy), row: r });
+  }));
+  place();
+  for (let pass = 0; pass < 3; pass += 1) {
+    for (const row of rows) {
+      const key = (n) => {
+        const xs = neighbors.get(n.id).map((id) => pos.get(id)).filter((p) => p && p.row !== pos.get(n.id).row).map((p) => p.x);
+        return xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : pos.get(n.id).x;
+      };
+      const keys = new Map(row.items.map((n) => [n.id, key(n)]));
+      row.items.sort((a, b) => keys.get(a.id) - keys.get(b.id) || a.name.localeCompare(b.name));
+    }
+    place();
+  }
+  return { rows, pos };
+}
+
+function edgePath(a, b) {
+  const ax = a.x + TOPO.w / 2;
+  const bx = b.x + TOPO.w / 2;
+  if (a.row === b.row) {
+    const y = a.y;
+    return `M ${ax} ${y} C ${ax} ${y - 34}, ${bx} ${y - 34}, ${bx} ${y}`;
+  }
+  const down = b.y > a.y;
+  const y1 = down ? a.y + TOPO.h : a.y;
+  const y2 = down ? b.y : b.y + TOPO.h;
+  const mid = (y1 + y2) / 2;
+  return `M ${ax} ${y1} C ${ax} ${mid}, ${bx} ${mid}, ${bx} ${y2}`;
+}
+
+function topologyDiagram(data, onSelect) {
+  const { rows, pos } = layoutTopology(data.nodes, data.edges);
+  const columns = Math.max(1, ...rows.map((r) => r.items.length));
+  const width = TOPO.left + columns * (TOPO.w + TOPO.gx);
+  const height = TOPO.top * 2 + rows.length * (TOPO.h + TOPO.gy);
+  const marker = (id, cls) => svg("marker", { id, viewBox: "0 0 10 10", refX: "9", refY: "5", markerWidth: "7", markerHeight: "7", orient: "auto-start-reverse" },
+    svg("path", { d: "M 0 0 L 10 5 L 0 10 z", class: `topo-arrow ${cls}` }));
+  const root = svg("svg", { class: "topology-svg", viewBox: `0 0 ${width} ${height}`, width, height, role: "group",
+    "aria-label": `Dependency diagram with ${data.nodes.length} resources and ${data.edges.length} dependencies` },
+  svg("defs", {}, marker("topo-arrow-config", "config"), marker("topo-arrow-observed", "observed"),
+    marker("topo-arrow-failing", "failing"), marker("topo-arrow-network", "network")));
+
+  rows.forEach((row, r) => {
+    if (!row.label) return;
+    const span = rows.slice(r).findIndex((other, i) => i > 0 && (other.tier !== row.tier || other.label));
+    const count = span === -1 ? rows.length - r : span;
+    const y = TOPO.top + r * (TOPO.h + TOPO.gy) - TOPO.gy / 4;
+    root.append(svg("rect", { class: `topo-band tier-${row.tier}`, x: 4, y, width: width - 8, height: count * (TOPO.h + TOPO.gy) - TOPO.gy / 2, rx: 8 }),
+      svg("text", { class: "topo-band-label", x: 14, y: y + 18 }, row.label));
+  });
+
+  const edgeEls = [];
+  const edgeLayer = svg("g", { class: "topo-edges" });
+  for (const e of data.edges) {
+    const a = pos.get(e.source);
+    const b = pos.get(e.target);
+    if (!a || !b) continue;
+    const cls = edgeClass(e);
+    const el = svg("path", { class: `topo-edge ${cls}`, d: edgePath(a, b), "marker-end": `url(#topo-arrow-${cls.split(" ").pop()})` },
+      svg("title", {}, `${e.kind}${edgeSummary(e) ? `: ${edgeSummary(e)}` : ""}`));
+    edgeEls.push([e, el]);
+    edgeLayer.append(el);
+  }
+  root.append(edgeLayer);
+
+  const nodeEls = new Map();
+  for (const n of data.nodes) {
+    const p = pos.get(n.id);
+    const classes = ["topo-node", `tier-${n.tier}`, n.redundancy ? "spof" : "", n.in_scope ? "" : "outside"].filter(Boolean).join(" ");
+    const g = svg("g", { class: classes, transform: `translate(${p.x} ${p.y})`, tabindex: 0, role: "button",
+      "aria-label": `${n.name}, ${n.type_label}` },
+    svg("title", {}, `${n.name}\n${n.type_label}${n.location ? ` · ${n.location}` : ""}${n.redundancy ? `\nNo redundancy: ${n.redundancy}` : ""}`),
+    svg("rect", { width: TOPO.w, height: TOPO.h, rx: 8 }),
+    svg("text", { class: "topo-name", x: 10, y: 19 }, clip(n.name, 23)),
+    svg("text", { class: "topo-type", x: 10, y: 36 }, clip(`${n.type_label}${n.location ? ` · ${n.location}` : ""}`, 30)),
+    n.finding_count ? svg("g", { class: "topo-count" }, svg("circle", { cx: TOPO.w - 12, cy: 12, r: 9 }),
+      svg("text", { x: TOPO.w - 12, y: 16 }, n.finding_count > 99 ? "99+" : n.finding_count)) : null);
+    g.addEventListener("click", () => onSelect(n.id));
+    g.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); onSelect(n.id); } });
+    nodeEls.set(n.id, g);
+    root.append(g);
+  }
+
+  root.highlight = (id) => {
+    root.classList.toggle("has-selection", Boolean(id));
+    const related = new Set([id]);
+    for (const [e, el] of edgeEls) {
+      const on = e.source === id || e.target === id;
+      el.classList.toggle("related", on);
+      if (on) { related.add(e.source); related.add(e.target); }
+    }
+    for (const [nid, el] of nodeEls) {
+      el.classList.toggle("selected", nid === id);
+      el.classList.toggle("related", related.has(nid));
+    }
+    const el = nodeEls.get(id);
+    if (el) el.scrollIntoView({ block: "nearest", inline: "center", behavior: "smooth" });
+  };
+  return root;
+}
+
+function topologyDetails(data, id) {
+  const node = data.nodes.find((n) => n.id === id);
+  if (!node) return h("p", { class: "muted small" }, "Select a resource in the diagram to see its dependencies and findings.");
+  const names = new Map(data.nodes.map((n) => [n.id, n.name]));
+  const edgeItem = (e, otherId) => h("li", { class: "small" }, h("strong", {}, names.get(otherId) || otherId), ` · ${e.kind}`,
+    edgeSummary(e) ? h("div", { class: "muted" }, edgeSummary(e)) : null, e.failing ? h("span", { class: "badge high" }, "Failing") : null);
+  const outgoing = data.edges.filter((e) => e.source === id);
+  const incoming = data.edges.filter((e) => e.target === id);
+  return h("div", { class: "stack" },
+    h("h2", {}, node.name),
+    h("div", { class: "row small" }, h("span", { class: "badge" }, node.type_label), node.location ? h("span", { class: "badge" }, node.location) : null,
+      node.in_scope ? null : h("span", { class: "badge" }, "Outside scan scope")),
+    node.applications.length ? h("div", { class: "small muted" }, `Applications: ${node.applications.join(", ")}`) : null,
+    node.redundancy ? h("div", { class: "callout small" }, `No redundancy: this ${node.type_label} ${node.redundancy}.`) : null,
+    h("h3", {}, `Findings (${node.finding_count})`),
+    node.findings.length ? h("ul", { class: "plain" }, node.findings.map((f) => h("li", { class: "small row" }, severityBadge(f.severity),
+      h("a", { href: recommendationLink({ source: f.source, rule_id: f.rule_id }) }, f.title)))) : h("p", { class: "muted small" }, "None."),
+    h("h3", {}, `Depends on (${outgoing.length})`),
+    outgoing.length ? h("ul", { class: "plain" }, outgoing.map((e) => edgeItem(e, e.target))) : h("p", { class: "muted small" }, "Nothing."),
+    h("h3", {}, `Used by (${incoming.length})`),
+    incoming.length ? h("ul", { class: "plain" }, incoming.map((e) => edgeItem(e, e.source))) : h("p", { class: "muted small" }, "Nothing."),
+    h("div", { class: "small muted code-id" }, node.id));
+}
+
+async function renderTopology() {
+  const params = new URLSearchParams({ network: topoState.network });
+  if (topoState.application) params.set("application", topoState.application);
+  let data;
+  try {
+    data = await api(`/api/topology?${params}`);
+  } catch (error) {
+    if (error.status === 404 && topoState.application) {
+      topoState.application = "";
+      return renderTopology();
+    }
+    throw error;
+  }
+  const header = [h("h1", {}, "Topology"),
+    h("p", { class: "muted" }, "How resources depend on each other: configuration from Resource Graph, managed identity access, and calls observed by Application Insights. Arrows point from a resource to what it depends on.")];
+  if (!data.available) {
+    setView(header, emptyState(data.note, h("button", { class: "primary", onclick: startScan }, "Run scan")));
+    return;
+  }
+  const controls = h("div", { class: "filters" },
+    h("div", { class: "field" }, h("label", { for: "topo-app" }, "Application"),
+      h("select", { id: "topo-app", onchange: (e) => { topoState.application = e.target.value; route(); } },
+        h("option", { value: "" }, "All resources"),
+        data.applications.map((name) => h("option", { value: name, selected: topoState.application === name }, name)))),
+    h("label", { class: "row" }, h("input", { type: "checkbox", checked: topoState.network,
+      onchange: (e) => { topoState.network = e.target.checked; route(); } }), "Show network and monitoring detail"));
+  const legend = h("div", { class: "row small topo-legend" },
+    h("span", { class: "swatch config" }), "Configured", h("span", { class: "swatch observed" }), "Observed call",
+    h("span", { class: "swatch failing" }), "Failing call", h("span", { class: "swatch network" }), "Network",
+    h("span", { class: "swatch spof" }), "No redundancy", h("span", { class: "swatch outside" }), "Outside scan scope");
+
+  const details = h("div", { class: "panel topo-details" });
+  let diagram = null;
+  const select = (id) => {
+    details.replaceChildren(topologyDetails(data, id));
+    if (diagram) diagram.highlight(id);
+  };
+  const issueCount = TOPO_ISSUES.reduce((total, [key]) => total + (data.issues[key] || []).length, 0);
+  const issues = h("div", { class: "panel stack" }, h("h2", {}, `Topology issues (${issueCount})`),
+    issueCount ? null : h("p", { class: "muted small" }, "No shared single points of failure, shared dependencies, cross-region dependencies, or failing calls found."),
+    TOPO_ISSUES.filter(([key]) => (data.issues[key] || []).length).map(([key, label]) => h("div", { class: "stack" },
+      h("h3", {}, `${label} (${data.issues[key].length})`),
+      h("ul", { class: "plain topo-issues" }, data.issues[key].map((issue) => h("li", { class: "stack" },
+        h("div", { class: "row" }, severityBadge(issue.severity), statusBadge(issue.status),
+          h("a", { href: recommendationLink({ source: "Topology analysis", rule_id: issue.rule_id }) }, issue.resource),
+          data.nodes.some((n) => n.id === issue.resource_id.toLowerCase())
+            ? h("button", { class: "link small", type: "button", onclick: () => select(issue.resource_id.toLowerCase()) }, "Show in diagram") : null),
+        h("div", { class: "small muted" }, issue.summary),
+        issue.paths && issue.paths.length ? h("div", { class: "small" }, `Paths: ${issue.paths.join("; ")}`) : null))))));
+
+  const notes = [...(data.notes || [])];
+  if (data.truncated) notes.push(`The stored graph was trimmed to stay small (${Object.entries(data.truncated).map(([k, v]) => `${v} ${k}`).join(", ")} left out).`);
+  const body = data.nodes.length
+    ? h("div", { class: "topo-layout" },
+      h("div", { class: "panel topo-canvas" }, (diagram = topologyDiagram(data, select))),
+      details)
+    : emptyState(topoState.application ? "No dependencies found for this application's resources." : "No dependencies found in the scanned scope.");
+  details.replaceChildren(topologyDetails(data, ""));
+  setView(header, controls, legend,
+    h("p", { class: "small muted" }, `${data.counts.nodes} resources and ${data.counts.edges} dependencies${topoState.network ? "" : " (network and monitoring detail hidden)"}.`),
+    body, issues,
+    notes.length ? h("ul", { class: "plain small muted" }, notes.map((n) => h("li", {}, n))) : null);
+}
+
 // ---------- profile ----------
 
 async function renderProfile() {
@@ -560,6 +826,17 @@ function scopeRow(s) {
     h("td", {}, accessBadge(s.identities.agent)));
 }
 
+function managementGroupRow(g) {
+  const subs = g.subscriptions || [];
+  return h("tr", {},
+    h("td", {}, h("input", { type: "checkbox", "data-mg": g.management_group_id, checked: !!g.selected, "aria-label": `Scan management group ${g.name || g.management_group_id}` })),
+    h("td", {}, g.name || "—", h("div", { class: "small muted" }, g.management_group_id)),
+    h("td", { class: "small", title: subs.map((s) => s.name || s.subscription_id).join(", ") },
+      g.identities ? `${subs.length} visible` : "Not checked"),
+    h("td", {}, g.identities ? accessBadge(g.identities.dashboard) : "—"),
+    h("td", {}, g.identities ? accessBadge(g.identities.agent) : "—"));
+}
+
 async function loadScope(panel) {
   let data;
   try {
@@ -599,13 +876,45 @@ async function loadScope(panel) {
   };
   const save = async () => {
     const subscription_ids = [...panel.querySelectorAll("[data-sub]")].filter((c) => c.checked).map((c) => c.dataset.sub);
+    const management_group_ids = [...panel.querySelectorAll("[data-mg]")].filter((c) => c.checked).map((c) => c.dataset.mg);
     const selectedRegions = [...panel.querySelectorAll("[data-region]")].filter((c) => c.checked).map((c) => c.dataset.region);
     try {
-      await api("/api/scope", { method: "PUT", body: JSON.stringify({ subscription_ids, regions: selectedRegions }) });
+      await api("/api/scope", { method: "PUT", body: JSON.stringify({ subscription_ids, management_group_ids, regions: selectedRegions }) });
       toast("Scan scope saved. Run a scan to apply it.");
       loadScope(panel);
     } catch (error) {
       toast(`Couldn't save the scope: ${error.message}`);
+    }
+  };
+
+  const groups = data.management_groups || [];
+  const groupIds = new Set(groups.map((g) => g.management_group_id.toLowerCase()));
+  const mgBody = h("tbody", {}, [
+    ...groups.map((g) => managementGroupRow({ ...g, selected: true })),
+    ...(data.available_management_groups || []).filter((g) => !groupIds.has(g.management_group_id.toLowerCase()))
+      .map((g) => managementGroupRow({ ...g, selected: false })),
+  ]);
+  const mgCommands = groups.filter((g) => g.commands.length).flatMap((g) => g.commands);
+  const mgInput = h("input", { placeholder: "management-group-id", "aria-label": "Management group ID to add", size: 30 });
+  const mgResult = h("div", { class: "small" });
+  const addGroup = async () => {
+    const id = mgInput.value.trim();
+    if (!/^[A-Za-z0-9\-_.()]{1,90}$/.test(id)) {
+      mgResult.replaceChildren(h("span", { class: "error" }, "Enter a management group ID (not its display name)."));
+      return;
+    }
+    mgResult.replaceChildren(h("span", { class: "spinner" }), "Checking access…");
+    try {
+      const access = await api("/api/scope/check-management-group", { method: "POST", body: JSON.stringify({ management_group_id: id }) });
+      const existing = [...panel.querySelectorAll("[data-mg]")].find((c) => c.dataset.mg.toLowerCase() === id.toLowerCase());
+      if (existing) existing.closest("tr").replaceWith(managementGroupRow({ ...access, selected: true }));
+      else mgBody.append(managementGroupRow({ ...access, selected: true }));
+      mgResult.replaceChildren(access.ready
+        ? h("p", {}, `Both identities can read this management group (${access.subscriptions.length} subscriptions visible). Save the scope to include it.`)
+        : h("div", {}, h("p", {}, "Added to the list. Roles assigned on the management group apply to every subscription under it. An Owner or User Access Administrator of the group runs:"),
+          h("pre", {}, h("code", {}, access.commands.join("\n")))));
+    } catch (error) {
+      mgResult.replaceChildren(h("span", { class: "error" }, error.message));
     }
   };
 
@@ -619,6 +928,14 @@ async function loadScope(panel) {
       h("pre", {}, h("code", {}, commands.join("\n")))) : null,
     h("h3", { class: "section" }, "Add a subscription the dashboard can't see yet"),
     h("div", { class: "row" }, addInput, h("button", { onclick: add }, "Check access")), addResult,
+    h("h3", { class: "section" }, "Management groups"),
+    h("p", { class: "small muted" }, "Scans also cover every enabled subscription under a selected management group, including ones added later."),
+    mgBody.children.length
+      ? h("table", {}, h("thead", {}, h("tr", {}, ["Scan", "Management group", "Subscriptions", "Dashboard access", "Agent access"].map((t) => h("th", {}, t)))), mgBody)
+      : h("p", { class: "small muted" }, "The dashboard can't see any management groups. Add one by ID to check access."),
+    mgCommands.length ? h("div", { class: "callout section" }, h("p", {}, "Some selected management groups are missing read-only roles. An Owner or User Access Administrator runs:"),
+      h("pre", {}, h("code", {}, mgCommands.join("\n")))) : null,
+    h("div", { class: "row" }, mgInput, h("button", { onclick: addGroup }, "Check access")), mgResult,
     h("h3", { class: "section" }, "Regions"),
     h("p", { class: "small muted" }, "Leave every region unchecked to scan all of them. Global resources are always included."),
     regions);
@@ -662,8 +979,13 @@ async function renderIacList() {
   const terraformReady = !!(languages.terraform && languages.terraform.available);
   const bicepReady = !languages.bicep || languages.bicep.available;
   const fileInput = h("input", { type: "file", id: "iac-file", accept: ".zip,.bicep,.bicepparam,.json,.tf,.tfvars" });
+  const lensInfo = Object.fromEntries((data.lenses || []).map((l) => [l.baseline, l]));
+  const ruleSetGroups = [["Pillars", (v) => !v.startsWith("Lens.") && v !== "Azure.MCSB.v1"], ["Workload lenses", (v) => v.startsWith("Lens.")],
+    ["Security benchmark", (v) => v === "Azure.MCSB.v1"]];
   const lens = h("select", { id: "iac-lens", "aria-label": "Rule set" },
-    Object.entries(data.baselines).map(([value, label]) => h("option", { value }, value in terraformBaselines ? label : `${label} (Bicep and ARM only)`)));
+    ruleSetGroups.map(([group, test]) => h("optgroup", { label: group },
+      Object.entries(data.baselines).filter(([value]) => test(value)).map(([value, label]) =>
+        h("option", { value, title: lensInfo[value] ? lensInfo[value].description : null }, value in terraformBaselines ? label : `${label} (Bicep and ARM only)`)))));
   const status = h("div", { class: "small muted", role: "status" });
   const submit = async (start) => {
     status.replaceChildren(h("span", { class: "spinner" }), "Starting the review…");
@@ -701,7 +1023,7 @@ async function renderIacList() {
       h("button", { class: "primary", type: "button", onclick: upload, disabled: !data.available }, "Review"),
       h("button", { type: "button", onclick: () => sample("bicep"), disabled: !bicepReady || !data.available }, "Try the Bicep sample"),
       h("button", { type: "button", onclick: () => sample("terraform"), disabled: !terraformReady }, "Try the Terraform sample")),
-    h("p", { class: "small muted" }, "For Terraform, \"All pillars\" runs every Trivy Azure check and a pillar keeps the checks mapped to it; the Microsoft cloud security benchmark is Bicep and ARM only."),
+    h("p", { class: "small muted" }, "For Terraform, \"All pillars\" runs every Trivy Azure check and a pillar keeps the checks mapped to it; the Microsoft cloud security benchmark is Bicep and ARM only. A workload lens, modelled on the Well-Architected workload guidance, runs every check, keeps the results on the resource types that workload uses, and weights the pillars it emphasizes in the ranking."),
     status);
 
   const rows = data.reviews.map((r) => h("tr", {
@@ -747,6 +1069,7 @@ async function renderIacReview(reviewId) {
       h("span", { class: "badge" }, `${r.resources} resources evaluated`), h("span", { class: "badge" }, `${r.rules_failed} rules failed`),
       h("span", { class: "badge" }, `${r.rules_passed} checks passed`),
       h("span", { class: "badge", title: Object.entries(r.tools || {}).map(([k, v]) => `${k} ${v}`).join(", ") }, `${r.duration_s}s`)),
+    r.workload_lens ? lensNote(r.workload_lens) : null,
     r.error ? h("div", { class: "callout" }, h("strong", {}, "Review failed: "), r.error) : null,
     r.compile_errors.length ? h("div", { class: "callout" }, h("strong", {}, terraform ? "Parser warnings: " : "Didn't compile: "), h("ul", { class: "plain" }, r.compile_errors.map((e) => h("li", { class: "small" }, e)))) : null,
     Object.keys(r.parameters_assumed).length ? h("div", { class: "callout info small" },
@@ -906,6 +1229,7 @@ async function route() {
     else if (page === "recommendation") await renderRecommendation(decodeURIComponent(rest[0]), decodeURIComponent(rest.slice(1).join("/")));
     else if (page === "applications") await renderApplications();
     else if (page === "architecture") await renderArchitecture();
+    else if (page === "topology") await renderTopology();
     else if (page === "iac" && rest[0]) await renderIacReview(decodeURIComponent(rest[0]));
     else if (page === "iac") await renderIacList();
     else if (page === "profile") await renderProfile();

@@ -45,8 +45,8 @@ INSTRUCTIONS = """\
 Azure Well-Architected Agent data for the user's Azure environment: scans of the selected subscriptions against the
 five Well-Architected pillars (evidence from Azure Advisor, Microsoft Defender for Cloud, the Azure Proactive
 Resiliency Library, custom rules, Azure Monitor utilization, and Cost Management), recommendations ranked in code
-against the user's goal profile, application and architecture views, generated remediation, pre-deployment IaC
-reviews (Bicep, ARM, Terraform), and finding status tracking.
+against the user's goal profile, application and architecture views, the application dependency topology, generated
+remediation, pre-deployment IaC reviews (Bicep, ARM, Terraform), and finding status tracking.
 Ground every statement about the environment in tool results and cite finding IDs (F-...). Don't invent findings,
 scores, or savings; savings are estimates. Remediation is a proposal for the user; nothing here changes Azure.
 Call set_finding_status only when the user explicitly asks to record a decision."""
@@ -70,9 +70,9 @@ def _csv(name: str, default: tuple[str, ...] = ()) -> set[str]:
 class EntraTokenValidator:
     """Validates v2 access tokens for the dashboard API's user_impersonation scope issued by the tenant."""
 
-    def __init__(self, tenant_id: str, client_id: str, principals: set[str], client_apps: set[str]):
+    def __init__(self, tenant_id: str, client_id: str, principals: set[str], client_apps: set[str], groups: set[str] | None = None):
         self.tenant_id, self.client_id = tenant_id, client_id
-        self.principals, self.client_apps = principals, client_apps
+        self.principals, self.client_apps, self.groups = principals, client_apps, groups or set()
         self.issuer = f"https://login.microsoftonline.com/{tenant_id}/v2.0"
         self._keys = jwt.PyJWKClient(f"https://login.microsoftonline.com/{tenant_id}/discovery/v2.0/keys", cache_keys=True, lifespan=3600)
 
@@ -81,7 +81,7 @@ class EntraTokenValidator:
         tenant, client = os.environ.get("WAF_TENANT_ID", ""), os.environ.get("WAF_AUTH_CLIENT_ID", "")
         if not tenant or not client:
             return None
-        return cls(tenant, client, _csv("WAF_MCP_PRINCIPALS"), _csv("WAF_MCP_CLIENT_APPS", DEFAULT_CLIENT_APPS))
+        return cls(tenant, client, _csv("WAF_MCP_PRINCIPALS"), _csv("WAF_MCP_CLIENT_APPS", DEFAULT_CLIENT_APPS), _csv("WAF_MCP_GROUPS"))
 
     @staticmethod
     def scope_for(resource: str) -> str:
@@ -106,9 +106,14 @@ class EntraTokenValidator:
         if self.client_apps and client not in self.client_apps:
             raise AuthError(403, "invalid_token", "This client application isn't allowed to use the MCP server.")
         user = str(claims.get("oid", "")).lower()
-        if not self.principals or user not in self.principals:
-            raise AuthError(403, "invalid_token", "This user isn't allowed to use the MCP server.")
-        return claims
+        if user and user in self.principals:
+            return claims
+        if self.groups:
+            if "groups" in (claims.get("_claim_names") or {}):
+                raise AuthError(403, "invalid_token", "You're in too many groups for the token to list them; ask the owner to add your user ID instead.")
+            if self.groups & {str(g).lower() for g in claims.get("groups") or []}:
+                return claims
+        raise AuthError(403, "invalid_token", "This user isn't allowed to use the MCP server.")
 
 
 def _base_url(request: Request) -> str:
@@ -183,6 +188,8 @@ def build_server(dash: Any) -> FastMCP:
                           Field(description="Only this pillar.")] = None,
         application: Annotated[str | None, Field(description="Only findings on this defined application.")] = None,
         theme: Annotated[str | None, Field(description="Only this architecture theme (id or name).")] = None,
+        lens: Annotated[Literal["ai", "mission_critical", "app_platform", "data", "saas"] | None,
+                        Field(description="Workload lens (see list_lenses): keeps its resource types and weights its pillars.")] = None,
         quick_wins_only: Annotated[bool, Field(description="Only high-impact, low-effort items.")] = False,
         include_suppressed: Annotated[bool, Field(description="Include findings marked accepted risk or dismissed.")] = False,
         limit: Annotated[int, Field(description="Items to return (1-50).")] = 10,
@@ -192,8 +199,15 @@ def build_server(dash: Any) -> FastMCP:
         effort, quick-win flag, the reasons for its rank, applications, savings, trade-offs, goal conflicts,
         status, and its source and rule_id (pass both to get_recommendation)."""
         data = await call(dash.recommendations(pillar=pillar, application=application, theme=theme,
-                                               quick_wins=quick_wins_only, include_suppressed=include_suppressed))
-        return {**page(data["items"], limit, offset), "hidden_findings": data.get("hidden_findings", 0)}
+                                               quick_wins=quick_wins_only, include_suppressed=include_suppressed, lens=lens))
+        return {**page(data["items"], limit, offset), "hidden_findings": data.get("hidden_findings", 0), "lens": data.get("lens")}
+
+    @mcp.tool(annotations=read_only)
+    async def list_lenses() -> list[dict[str, Any]]:
+        """Workload lenses modelled on the Azure Well-Architected workload guidance (AI, mission-critical, app platform,
+        data platform, SaaS): id (for get_prioritized_recommendations), IaC rule set (baseline, for review_iac),
+        resource types, pillar weights, and guidance link."""
+        return await dash.lenses()
 
     @mcp.tool(annotations=read_only)
     async def get_recommendation(
@@ -219,10 +233,21 @@ def build_server(dash: Any) -> FastMCP:
         return dash.application_report(scan, await dash.state.store.load_profile(), application)
 
     @mcp.tool(annotations=read_only)
-    async def get_architecture_insights(limit: Annotated[int, Field(description="Themes to return (1-14).")] = 8) -> list[dict[str, Any]]:
+    async def get_architecture_insights(limit: Annotated[int, Field(description="Themes to return (1-15).")] = 8) -> list[dict[str, Any]]:
         """Findings grouped into cross-cutting architecture themes (zone redundancy, network exposure, monitoring,
         identity, idle resources, ...) with scope, applications, cost, typical effort, and trade-offs."""
-        return (await call(dash.architecture()))[: max(1, min(limit, 14))]
+        return (await call(dash.architecture()))[: max(1, min(limit, 15))]
+
+    @mcp.tool(annotations=read_only)
+    async def get_topology(
+        application: Annotated[str | None, Field(description="Application name; omit for the whole scanned environment.")] = None,
+        include_network: Annotated[bool, Field(description="Include subnets, VNets, NICs, NSGs, and telemetry links.")] = False,
+    ) -> dict[str, Any]:
+        """Application topology from the latest scan: resources by tier and dependency edges (configured from resource
+        settings and managed identity role assignments; observed from Application Insights calls with counts, failures,
+        and p95 latency), plus issues computed in code with finding IDs: shared single points of failure, shared
+        dependencies, cross-region dependencies, and failing or slow calls."""
+        return await call(dash.topology(application=application, network=include_network, detail=False))
 
     @mcp.tool(annotations=read_only)
     async def get_profile() -> dict[str, Any]:
@@ -261,7 +286,9 @@ def build_server(dash: Any) -> FastMCP:
                                                            "Bicep, .bicepparam, ARM JSON, or Terraform (.tf, .tfvars); one language per review. "
                                                            "Include every local module the entry files reference.")],
         baseline: Annotated[str, Field(description="Rule set: Azure.Default (all pillars), Azure.Pillar.<Reliability|Security|CostOptimization|"
-                                                   "OperationalExcellence|PerformanceEfficiency>, or Azure.MCSB.v1 (Bicep and ARM only).")] = "Azure.Default",
+                                                   "OperationalExcellence|PerformanceEfficiency>, a workload lens Lens.<ai|mission_critical|"
+                                                   "app_platform|data|saas> (all checks kept to the lens's resource types, ranked with its "
+                                                   "pillar weights; see list_lenses), or Azure.MCSB.v1 (Bicep and ARM only).")] = "Azure.Default",
         name: Annotated[str, Field(description="Short name for the review.")] = "vscode",
     ) -> dict[str, Any]:
         """Pre-deployment review of infrastructure as code before it's deployed: PSRule for Azure (Bicep, ARM) or
@@ -382,7 +409,7 @@ class McpEndpoint:
 
     def validator(self) -> EntraTokenValidator | None:
         # Rebuilt when the settings change (tests), otherwise cached with its signing keys.
-        settings = tuple(os.environ.get(name, "") for name in ("WAF_TENANT_ID", "WAF_AUTH_CLIENT_ID", "WAF_MCP_PRINCIPALS", "WAF_MCP_CLIENT_APPS"))
+        settings = tuple(os.environ.get(name, "") for name in ("WAF_TENANT_ID", "WAF_AUTH_CLIENT_ID", "WAF_MCP_PRINCIPALS", "WAF_MCP_CLIENT_APPS", "WAF_MCP_GROUPS"))
         if self._validator is None or self._settings != settings:
             self._validator, self._settings = EntraTokenValidator.from_env(), settings
         return self._validator

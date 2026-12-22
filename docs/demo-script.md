@@ -58,6 +58,7 @@ If the audience knows the AWS launch, show the [comparison table](#comparison-wi
 
 - **Applications**: resources, spend, findings by pillar, savings, and goal conflicts per application.
 - **Architecture**: findings grouped into cross-cutting themes (zone redundancy, network exposure, monitoring, identity, idle resources, and more) with scope, cost of affected resources, effort, and trade-offs.
+- **Topology**: the dependency diagram (configured links plus calls observed by Application Insights). Pick an application, click **Show in diagram** on a single point of failure, and walk the paths of what depends on it.
 
 > "These are the three levels AWS describes — resource, application, architecture."
 
@@ -77,7 +78,7 @@ Prompts that demo well:
 - Open **contoso-web (sample)**: a web app, SQL database, and Key Vault with deliberate issues. Show the findings by pillar with their file and module.
 - Open the agent review: summary, top risks, minimal Bicep changes, and trade-offs.
 - Select **Try the Terraform sample** to show the same experience for Terraform (checks from Trivy, with file and line).
-- Mention the rule sets: all pillars, a single pillar, or (for Bicep and ARM) the Microsoft cloud security benchmark, powered by PSRule for Azure.
+- Mention the rule sets: all pillars, a single pillar, a workload lens (AI, mission-critical, app platform, data platform, SaaS), or (for Bicep and ARM) the Microsoft cloud security benchmark, powered by PSRule for Azure.
 
 > "Shift left: the same goals and ranking apply to templates that haven't been deployed yet."
 
@@ -116,7 +117,7 @@ Based on the [AWS announcement](https://aws.amazon.com/blogs/aws/announcing-aws-
 | Cross-pillar trade-offs | Yes | Yes, with goal conflicts flagged |
 | Remediation options | Console, CLI, updated IaC | Portal, Azure CLI, Bicep |
 | Roll out and verify | Step-by-step instructions to roll out and verify | Status tracking; the next scan verifies fixes and reopens ones still detected |
-| Pre-deployment review | Terraform, CloudFormation, CDK, with a chosen lens | Bicep, ARM, and Terraform, with pillar rule sets (plus the security benchmark for Bicep and ARM) |
+| Pre-deployment review | Terraform, CloudFormation, CDK, with a chosen lens | Bicep, ARM, and Terraform, with pillar rule sets, workload lenses (AI, mission-critical, app platform, data platform, SaaS), and the security benchmark for Bicep and ARM |
 | Programmatic access | API, MCP server, plugins | Remote MCP server with Microsoft Entra sign-in (GitHub Copilot and other MCP clients), dashboard chat, and the Foundry agent endpoint |
 | Evidence sources | AWS analysis of configurations, metrics, and topology | Advisor, Defender for Cloud, APRL, custom Resource Graph rules, Azure Monitor CPU utilization, Cost Management (no topology map yet) |
 | Quality and observability | Not described | Foundry tracing, batch evaluation, continuous evaluation |

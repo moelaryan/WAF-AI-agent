@@ -37,12 +37,13 @@ Deterministic collectors gather the evidence; the model only ranks, explains, an
 | WAF agent rules | Custom Resource Graph checks for gaps (idle VMs, empty plans, unattached disks, unused public IPs, HDD OS disks) | Cost, Performance |
 | Azure Monitor metrics | 14 days of daily average and peak utilization, one metrics call per resource, up to 300 resources per scan shared across types: CPU, used memory, OS/data disk IOPS consumed, and network for running VMs and scale sets; CPU and memory for App Service plans, PostgreSQL and MySQL flexible servers, and AKS nodes; CPU and data storage for single Azure SQL databases; server load and memory for Azure Cache for Redis and Azure Managed Redis; normalized RU consumption for provisioned-throughput Cosmos DB accounts. Underused when every load metric is low (CPU average below 5% with peak below 20%, memory peak below 40%, RU peak below 10%); saturated when CPU, memory, or disk average is above 80% or RU peaks above 90% on most days; storage above 80% (without auto-grow) is nearly full. | Cost (downsize), Performance (scale up or out), Reliability (grow storage) |
 | Azure Cost Management | Actual cost for the last 30 days by resource and service | Cost context and savings estimates |
+| Application topology | One Resource Graph query per dependency family (App Service plans and VNet integration, private endpoints, NICs, VM disks, subnets, VNet peering, NSGs, AKS, Container Apps environments, SQL databases and elastic pools, Application Insights workspaces, Application Gateway and Front Door backends, managed identity role assignments on resources), plus 7 days of Application Insights dependency calls (`AppDependencies`, queried through the ARM proxy for Log Analytics; Reader is enough) mapped to resources by hostname. Analysis in code: single points of failure shared by two or more dependents (`WAF-TOPO-001`), data services that three or more workloads, or workloads in two resource groups, depend on (`WAF-TOPO-002`), compute that depends on data in another region (`WAF-TOPO-003`), and observed calls with at least 100 calls that fail 5% or more (`WAF-TOPO-004`) or are slow at p95 (1 s for data services, 3 s otherwise; `WAF-TOPO-005`). | Reliability, Performance |
 
 Findings get stable IDs (`F-xxxxxxxxxxxx`). The scanner removes duplicates across sources (an APRL check that restates an Advisor recommendation is merged into the Advisor finding and noted under `also_reported_by`; utilization on a resource Advisor already flags for the same pillar is added to the Advisor finding as `evidence.utilization`), attaches each resource's 30-day cost and region, and ranks by severity, savings, and pillar. Underused resources get an estimated saving of half their cost (one size or tier smaller), labeled as an estimate; Cosmos DB accounts get no estimate because the saving depends on the throughput setting. A collector failure doesn't fail the scan; it's reported in the collector status.
 
 ### Scan scope
 
-Scans cover the subscriptions and regions selected under **Scan scope** on the dashboard's **Goals & apps** page; with no selection saved, they use `WAF_SUBSCRIPTION_IDS`. The page lists every subscription the dashboard's identity can read and checks, from role assignments, whether the dashboard and the agent identities have Reader, Security Reader, and Cost Management Reader (Owner or Contributor also counts, and assignments at a management group apply). For anything missing, including a subscription you add by ID that the dashboard can't see yet, it shows the `az role assignment create` commands for an owner to run. The dashboard never assigns roles itself. A region selection keeps only resources in those regions, plus global ones; spend totals still cover whole subscriptions.
+Scans cover the subscriptions, management groups, and regions selected under **Scan scope** on the dashboard's **Goals & apps** page; with no selection saved, they use `WAF_SUBSCRIPTION_IDS`. A selected management group covers every enabled subscription under it at any depth, resolved with Resource Graph at the start of each scan, so subscriptions added to the group later are scanned too (`--management-group` on `python -m waf.cli scan` does the same). The page lists every subscription and management group the dashboard's identity can read and checks, from role assignments, whether the dashboard and the agent identities have Reader, Security Reader, and Cost Management Reader (Owner or Contributor also counts, and assignments at a parent management group apply). For anything missing, including a subscription or management group you add by ID that the dashboard can't see yet, it shows the `az role assignment create` commands for an owner to run. The dashboard never assigns roles itself. A region selection keeps only resources in those regions, plus global ones; spend totals still cover whole subscriptions.
 
 ### Goal-aligned prioritization
 
@@ -54,7 +55,9 @@ Recommendations come in three levels, like the AWS Well-Architected Agent:
 |---|---|---|
 | Recommendation | `get_prioritized_recommendations` | Findings grouped across resources and scored: severity × pillar priority × application criticality × breadth × savings share × effort × goal alignment. Each item explains its rank, impact, effort, quick-win flag, applications, and trade-offs. |
 | Application | `get_application_report` | Footprint, 30-day spend, findings by pillar, savings, goal conflicts, and top recommendations per application. |
-| Architecture | `get_architecture_insights` | Findings grouped into 14 cross-cutting themes (zone redundancy, network exposure, monitoring, identity, idle resources, and more) with scope, cost of affected resources, typical effort, and trade-offs. |
+| Architecture | `get_architecture_insights` | Findings grouped into 15 cross-cutting themes (dependencies and failure modes, zone redundancy, network exposure, monitoring, identity, idle resources, and more) with scope, cost of affected resources, typical effort, and trade-offs. |
+
+The **Topology** page (and `get_topology` for the agent and MCP) shows how resources depend on each other, for the whole scope or one application (its resources plus one hop): an SVG diagram layered as edge, compute, hosting, data, external, network, and monitoring, with observed calls dashed, failing calls in red, and resources without redundancy outlined. Select a resource to see what it depends on, what uses it, and its findings. Arrows point from the dependent to its dependency. The scan stores a compact graph (up to 3,000 edges); scans from before this feature have none until the next scan.
 
 **Trade-offs** are deterministic: each theme records which pillars it improves and which it costs (for example, zone redundancy improves Reliability and costs money). When a recommendation works against a pillar you marked High, it's flagged as a goal conflict and ranked slightly lower.
 
@@ -82,7 +85,8 @@ Statuses are stored per finding ID, which is stable across scans, and a scan onl
 
 Like the AWS agent's architecture review of uploaded IaC, the **IaC review** page (and the `review_iac` agent tool) checks Bicep, ARM, and Terraform before it's deployed:
 
-1. Upload a `.zip` of a Bicep or Terraform project, a `.bicep`, `.bicepparam`, or `.tf` file, or an ARM template, and pick a rule set: all pillars (`Azure.Default`), a single Well-Architected pillar baseline, or the Microsoft cloud security benchmark (Bicep and ARM only). The language is detected from the files; one upload can't mix Terraform with Bicep or ARM.
+1. Upload a `.zip` of a Bicep or Terraform project, a `.bicep`, `.bicepparam`, or `.tf` file, or an ARM template, and pick a rule set: all pillars (`Azure.Default`), a single Well-Architected pillar baseline, a workload lens, or the Microsoft cloud security benchmark (Bicep and ARM only). The language is detected from the files; one upload can't mix Terraform with Bicep or ARM.
+   Workload lenses (`waf/lenses.py`) follow the Well-Architected workload guidance: **AI workloads** (`Lens.ai`: Azure OpenAI and AI Services, Machine Learning, AI Search, and their Key Vault, storage, registry, private networking, and monitoring), **Mission-critical** (`Lens.mission_critical`: every resource, Reliability weighted x1.5 and Operational Excellence x1.25), **App platform** (`Lens.app_platform`: App Service, Functions, Container Apps, AKS, API Management, Front Door, Application Gateway), **Data platform** (`Lens.data`: SQL, Cosmos DB, Storage, PostgreSQL, MySQL, Redis, Data Factory, Synapse, Databricks), and **SaaS and multitenant** (`Lens.saas`: every resource, Security, Cost Optimization, and Performance Efficiency weighted x1.25). A lens runs every check (PSRule `Azure.Default` or every Trivy Azure check), keeps the results on its resource types, and multiplies the goal weights of the pillars it emphasizes; each weighted recommendation says so in its reasons. The same lenses filter the **Recommendations** page (`lens` on `/api/recommendations`, `get_prioritized_recommendations`, and the MCP tool), and `/api/lenses`, `list_workload_lenses`, and the MCP `list_lenses` tool list them.
 2. For Bicep and ARM, the dashboard finds the entry points (`.bicepparam` files, Bicep files no other file references as a module, and ARM templates), compiles them with the Bicep CLI, and writes a parameters file. Values come from `.bicepparam` or `*.parameters.json`; any other required parameter gets a labeled placeholder.
 3. [PSRule for Azure](https://azure.github.io/PSRule.Rules.Azure/) evaluates the expanded resources, including resources inside modules. Each failed rule carries its Well-Architected pillar, severity, reasons, and documentation link, and is mapped back to its template and module.
 4. For Terraform, [Trivy](https://trivy.dev/) (`trivy config`) evaluates the root modules and local modules statically with its built-in Azure checks: no `terraform init`, plan, state, or credentials. Variables come from `terraform.tfvars` and `*.auto.tfvars` (or a lone other `.tfvars`); the review lists variables that have no value. Severity maps CRITICAL and HIGH to High, MEDIUM to Medium, and LOW to Low. Trivy doesn't tag pillars, so a keyword table in `waf/terraform.py` assigns one (backup, replication, zones, soft delete, and purge protection to Reliability; logging, diagnostics, monitoring, and alerts to Operational Excellence; everything else to Security). A pillar rule set keeps only the checks mapped to it. Each failed check (for example `AZU-0011`) has its resource, module, file and line, resolution, and Aqua documentation link.
@@ -100,53 +104,73 @@ Uploads are limited to 5 MB and to `.bicep`, `.bicepparam`, `.json`, `.tf`, and 
 5. ✅ **IaC review** — upload Bicep or ARM templates for a pre-deployment review with PSRule for Azure, ranked for your goals, plus an agent architecture review.
 6. ✅ **Demo readiness** — Foundry tracing, batch and continuous evaluation, and a [demo script](docs/demo-script.md).
 7. ✅ **Closing gaps with AWS** — scan scope with access checks, application scoping by subscription, region, and resource type, Azure Monitor utilization, finding status tracking with scan verification, and Terraform in the IaC review.
+8. ✅ **GitHub Copilot** — a remote MCP server on the dashboard and utilization for ten resource types.
+9. ✅ **Topology, lenses, and onboarding** — application topology from Resource Graph and Application Insights with single points of failure, shared dependencies, cross-region and failing calls; Performance Efficiency configuration, throttling, and latency checks; workload lenses; management group scope; one-command `azd up` with preflight checks, a dev container, teammate access, and a scan-access script.
 
 **Future:** a multi-tenant service that customers connect to with a multi-tenant app registration (admin consent, read-only roles, a managed identity as its credential), with data isolated per tenant. Today each tenant deploys its own copy.
 
 ## Prerequisites
 
-- [Azure Developer CLI](https://learn.microsoft.com/azure/developer/azure-developer-cli/install-azd) with the Foundry extension: `azd extension install microsoft.foundry`
-- [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) 2.80 or later
-- Python 3.13
-- Owner (or Contributor + User Access Administrator) on the target subscription, and **Foundry Project Manager** on the Foundry project to deploy and call the agent
+- [Azure Developer CLI](https://learn.microsoft.com/azure/developer/azure-developer-cli/install-azd) 1.27.1 or later with the Foundry agents extension: `azd extension install azure.ai.agents`
+- [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) 2.80 or later and [PowerShell 7](https://learn.microsoft.com/powershell/scripting/install/installing-powershell) (the deployment hooks use both)
+- Owner (or Contributor + User Access Administrator) on the deployment subscription, the right to assign roles on the subscriptions you scan, and permission to register an application in Microsoft Entra ID
+- Quota for the model in your region (300K tokens per minute of `gpt-6.1-sol` Global Standard by default)
+- Python 3.13 only to run or test the code locally; the deployment builds remotely
+
+No local tools? Open the repository in **GitHub Codespaces** (or a VS Code dev container): [.devcontainer](.devcontainer/devcontainer.json) installs azd, the Foundry extension, the Azure CLI, and PowerShell.
 
 ## Getting started
 
-The project uses [layered provisioning](https://learn.microsoft.com/azure/developer/azure-developer-cli/layered-provisioning): the `foundry` layer creates the Foundry account, project, model, and monitoring; the `dashboard` layer (`infra/dashboard`) adds the virtual network, Cosmos DB with a private endpoint, the Container Apps environment, dashboard, scan job, registry, and role assignments. The `preprovision` hook creates the Entra app registration for dashboard sign-in (you need permission to register applications); `postprovision` sets its redirect URI.
+The project uses [layered provisioning](https://learn.microsoft.com/azure/developer/azure-developer-cli/layered-provisioning): the `foundry` layer creates the Foundry account, project, model, and monitoring; the `dashboard` layer (`infra/dashboard`) adds the virtual network, Cosmos DB with a private endpoint, the Container Apps environment, dashboard, scan job, registry, and role assignments. One command deploys everything:
 
 ```bash
-azd auth login
+azd auth login --tenant-id <tenant-id>
+az login --tenant <tenant-id>       # the hooks use the Azure CLI; sign it in to the same tenant
 azd env new well-architected-agent-dev
 azd env set AZURE_SUBSCRIPTION_ID <subscription-id>
 azd env set AZURE_LOCATION eastus2
 azd env set AZURE_AI_PROJECT_NAME waf-agent-project
-azd env set WAF_SUBSCRIPTION_IDS <subscription-id-to-scan>[,<another>]
-azd provision foundry    # first: the dashboard layer reads this layer's outputs
-azd provision dashboard
-azd deploy               # the hosted agent and the dashboard (image built remotely in the registry)
-azd provision dashboard  # first time only: picks up the agent's endpoint and identity created by deploy
-azd deploy well-architected-agent  # first time only: picks up the dashboard URL for the store API
-python scripts/setup_evaluations.py  # once: custom evaluator, a baseline batch evaluation, hourly trace evaluation
+azd env set WAF_SUBSCRIPTION_IDS <subscription-id-to-scan>[,<another>]   # optional; defaults to the deployment subscription
+azd up
 ```
 
-On a new subscription, register the resource providers first (Owner can): `Microsoft.CognitiveServices`, `Microsoft.App`, `Microsoft.DocumentDB`, `Microsoft.ContainerRegistry`, `Microsoft.OperationalInsights`, `Microsoft.Insights`, `Microsoft.Network`, `Microsoft.ManagedIdentity`, and `Microsoft.Storage` with `az provider register -n <namespace>`. On each subscription you scan, register `Microsoft.Advisor`, `Microsoft.Security`, and `Microsoft.CostManagement`; Advisor recommendations, Defender assessments, and cost data can take up to a day or two to appear after that. The hooks call the Azure CLI, so sign it in to the same tenant as azd (`az login --tenant <tenant-id>`). After the first deployment, `azd provision` updates both layers.
+What `azd up` runs, in order:
 
-The dashboard identity gets Reader, Security Reader, and Cost Management Reader on each subscription in `WAF_SUBSCRIPTION_IDS` automatically, and so does the hosted agent's identity once it exists (the second `azd provision dashboard`). Open `WAF_DASHBOARD_URL` (from `azd env get-values`) and sign in.
+1. **Preflight checks** ([scripts/preflight.ps1](scripts/preflight.ps1), from the `preprovision` hook) stop the deployment early with a fix for each problem: tool versions, Azure CLI sign-in and tenant, your roles on the deployment and scanned subscriptions, whether you can register an application, and model quota in the region. They also register missing resource providers (`Microsoft.Advisor`, `Microsoft.Security`, and `Microsoft.CostManagement` on scanned subscriptions; Advisor, Defender, and cost data can take a day to appear after that). Run them on their own any time with `pwsh ./scripts/preflight.ps1 -Force`.
+2. The `preprovision` hook creates the Entra app registration for dashboard sign-in; `postprovision` sets its redirect URI and MCP identifier.
+3. Both layers are provisioned, then the hosted agent and the dashboard are deployed (the image is built remotely in the registry).
+4. On the first deployment only, the `postdeploy` hook ([scripts/finish-first-deploy.ps1](scripts/finish-first-deploy.ps1)) provisions the dashboard layer once more, because the hosted agent's identity exists only after its first deploy: it gets its read-only scan roles and access to the dashboard's store API.
 
-The model deployment uses 300K tokens per minute (`azure.yaml`), because reviews of larger templates and scans send long tool results to the model. After the first provision, the Foundry provider reads deployments from the `AI_PROJECT_DEPLOYMENTS` environment value, so to change capacity later, edit `capacity` in that value in `.azure/<env>/.env` (keep its escaping as it is) and run `azd provision foundry`.
+Open `WAF_DASHBOARD_URL` (from `azd env get-values`) and sign in. To set up evaluations once: `python scripts/setup_evaluations.py` (custom evaluator, a baseline batch evaluation, hourly trace evaluation). After the first deployment, `azd up`, `azd provision`, and `azd deploy` update everything.
+
+The dashboard and hosted agent identities get Reader, Security Reader, and Cost Management Reader on each subscription in `WAF_SUBSCRIPTION_IDS` automatically.
+
+The model deployment uses 300K tokens per minute (`azure.yaml`), because reviews of larger templates and scans send long tool results to the model. If the preflight reports too little quota, lower `capacity` under `ai-project` in `azure.yaml` before the first deployment (100K works for demos). After the first provision, the Foundry provider reads deployments from the `AI_PROJECT_DEPLOYMENTS` environment value, so to change capacity later, edit `capacity` in that value in `.azure/<env>/.env` (keep its escaping as it is) and run `azd provision foundry`.
+
+### Share with your team
+
+By default only the person who deployed can sign in. To let teammates use the dashboard and the MCP server:
+
+```powershell
+pwsh ./scripts/add-teammate.ps1 -User alice@contoso.com,bob@contoso.com   # users of the deployment's tenant
+pwsh ./scripts/add-teammate.ps1 -Group "WAF reviewers"                     # members of a security group
+pwsh ./scripts/add-teammate.ps1 -User colleague@fabrikam.com -Invite      # invite a guest from another tenant
+pwsh ./scripts/add-teammate.ps1 -User bob@contoso.com -Remove
+```
+
+The script resolves names to object IDs, records them in `WAF_ALLOWED_USER_IDS` and `WAF_ALLOWED_GROUP_IDS`, and runs `azd provision dashboard`. Container Apps sign-in admits those users and group members, and the MCP server accepts their tokens; with groups configured, the app registration adds security-group claims to tokens. Users in more than 200 groups don't get the group claim, so add them as users. Only the owner and the hosted agent can use the store API.
 
 ### Scan more subscriptions
 
-The hosted agent scans (`run_environment_scan`) and reads live configuration with its own Microsoft Entra identity, so it needs the same read-only roles as the dashboard. For subscriptions in `WAF_SUBSCRIPTION_IDS`, `azd provision dashboard` assigns them to both identities. For subscriptions you choose later under **Scan scope**, the page shows the exact commands; they look like this, for each identity:
+The hosted agent scans (`run_environment_scan`) and reads live configuration with its own Microsoft Entra identity, so it needs the same read-only roles as the dashboard. For subscriptions in `WAF_SUBSCRIPTION_IDS`, `azd provision dashboard` assigns them to both identities. For subscriptions and management groups you choose later under **Scan scope**, an Owner or User Access Administrator of them runs (for example in Azure Cloud Shell):
 
-```bash
-for role in "Reader" "Security Reader" "Cost Management Reader"; do
-  az role assignment create --role "$role" --assignee-object-id <principal-id> \
-    --assignee-principal-type ServicePrincipal --scope /subscriptions/<subscription-id>
-done
+```powershell
+pwsh ./scripts/grant-scan-access.ps1 -SubscriptionId <id>,<id> -ManagementGroupId <group-id>
+# Outside the azd project, pass the two identities shown on the Scan scope page:
+pwsh ./scripts/grant-scan-access.ps1 -SubscriptionId <id> -PrincipalId <dashboard-id>,<agent-id>
 ```
 
-Or add the subscription to `WAF_SUBSCRIPTION_IDS` and run `azd provision dashboard`.
+It assigns the three read-only roles to both identities and registers the resource providers scans read from. The Scan scope page also shows the equivalent `az role assignment create` commands. Roles on a management group apply to every subscription under it. Or add the subscription to `WAF_SUBSCRIPTION_IDS` and run `azd provision dashboard`.
 
 Try the deployed agent:
 
@@ -171,7 +195,7 @@ Start the server from the file or the MCP view. VS Code reads the server's prote
 | Tool | What it does |
 |---|---|
 | `get_scan_summary`, `get_prioritized_recommendations`, `get_recommendation`, `get_finding_details` | The latest scan, ranked against your goals, down to individual findings |
-| `get_application_report`, `get_architecture_insights`, `get_profile` | Application and architecture views, goals, and scan scope |
+| `get_application_report`, `get_architecture_insights`, `get_topology`, `get_profile` | Application, architecture, and dependency topology views, goals, and scan scope |
 | `get_remediation` | Portal, Azure CLI, and Bicep remediation for a finding (saved, or written by the agent in about a minute) |
 | `review_iac`, `get_iac_review`, `list_iac_reviews` | Pre-deployment review of Bicep, ARM, or Terraform files from your workspace |
 | `list_tracked_findings`, `set_finding_status` | Tracking; the status tool records a decision only when you ask |

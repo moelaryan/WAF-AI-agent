@@ -23,5 +23,13 @@ def subscription_ids_from_env() -> list[str]:
 
 
 def scan_scope(profile: "Profile") -> tuple[list[str], list[str]]:
-    """Subscriptions and regions to scan: the profile's selection, falling back to WAF_SUBSCRIPTION_IDS."""
-    return (profile.scope.subscription_ids or subscription_ids_from_env()), list(profile.scope.regions)
+    """Subscriptions and regions to scan: the profile's selection, falling back to WAF_SUBSCRIPTION_IDS when
+    neither subscriptions nor management groups are selected. Management groups: scope_management_groups."""
+    scope = profile.scope
+    default = [] if scope.management_group_ids else subscription_ids_from_env()
+    return (scope.subscription_ids or default), list(scope.regions)
+
+
+def scope_management_groups(profile: "Profile") -> list[str]:
+    """Management groups whose subscriptions scans also cover; resolved at scan time."""
+    return list(profile.scope.management_group_ids)

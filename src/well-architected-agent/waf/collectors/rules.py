@@ -1,4 +1,9 @@
-"""Custom Well-Architected checks that fill gaps not covered by Advisor, Defender, or APRL."""
+"""Custom Well-Architected checks that fill gaps not covered by Advisor, Defender, or APRL.
+
+Each rule is a Resource Graph query over configuration, so it works on day one without metric history: idle and
+unattached resources (Cost Optimization), and fixed capacity, missing autoscale, slow disks and networking, and
+limited tiers (Performance Efficiency).
+"""
 
 from __future__ import annotations
 
@@ -112,6 +117,135 @@ resources
 | project id, name, diskSku = tostring(sku.name), attachedTo = tostring(managedBy)
 """,
     ),
+    Rule(
+        id="WAF-PERF-002",
+        pillar=Pillar.PERFORMANCE,
+        severity=Severity.MEDIUM,
+        resource_type="microsoft.web/serverfarms",
+        title="App Service plan has no autoscale setting",
+        recommendation="The plan runs a fixed number of instances, so it can't add capacity under load. Add an "
+        "autoscale setting with CPU or memory rules (at least two instances for production), or turn on automatic "
+        "scaling for Premium v2 and v3 plans.",
+        learn_more_url="https://learn.microsoft.com/azure/app-service/manage-automatic-scaling",
+        # Consumption, Flex Consumption, Elastic Premium, and Logic Apps plans scale on their own.
+        query="""
+resources
+| where type =~ 'microsoft.web/serverfarms'
+| where tostring(sku.tier) !in~ ('Free', 'Shared', 'Dynamic', 'FlexConsumption', 'ElasticPremium', 'WorkflowStandard')
+| where toint(properties.numberOfSites) > 0 and coalesce(tobool(properties.elasticScaleEnabled), false) == false
+| extend targetId = tolower(id)
+| join kind=leftouter (
+    resources
+    | where type =~ 'microsoft.insights/autoscalesettings' and coalesce(tobool(properties.enabled), false)
+    | project targetId = tolower(tostring(properties.targetResourceUri)), autoscale = name
+) on targetId
+| where isempty(autoscale)
+| project id, name, skuName = tostring(sku.name), skuTier = tostring(sku.tier), instances = toint(sku.capacity)
+""",
+    ),
+    Rule(
+        id="WAF-PERF-003",
+        pillar=Pillar.PERFORMANCE,
+        severity=Severity.MEDIUM,
+        resource_type="microsoft.compute/virtualmachinescalesets",
+        title="VM scale set has no autoscale setting",
+        recommendation="The scale set runs a fixed instance count, so it can't add instances under load. Add an "
+        "autoscale setting with metric rules (CPU, memory, or queue length) or predictive autoscale.",
+        learn_more_url="https://learn.microsoft.com/azure/virtual-machine-scale-sets/virtual-machine-scale-sets-autoscale-overview",
+        # AKS node pools are scaled by the cluster autoscaler (WAF-PERF-004).
+        query="""
+resources
+| where type =~ 'microsoft.compute/virtualmachinescalesets'
+| where tostring(properties.orchestrationMode) !~ 'Flexible' and toint(sku.capacity) > 0
+| where isempty(tags['aks-managed-poolName'])
+| extend targetId = tolower(id)
+| join kind=leftouter (
+    resources
+    | where type =~ 'microsoft.insights/autoscalesettings' and coalesce(tobool(properties.enabled), false)
+    | project targetId = tolower(tostring(properties.targetResourceUri)), autoscale = name
+) on targetId
+| where isempty(autoscale)
+| project id, name, size = tostring(sku.name), instances = toint(sku.capacity)
+""",
+    ),
+    Rule(
+        id="WAF-PERF-004",
+        pillar=Pillar.PERFORMANCE,
+        severity=Severity.MEDIUM,
+        resource_type="microsoft.containerservice/managedclusters",
+        title="AKS node pools have the cluster autoscaler disabled",
+        recommendation="Node pools without the cluster autoscaler can't add nodes when pods are pending. Enable the "
+        "cluster autoscaler with minimum and maximum counts on these pools, or use node auto-provisioning.",
+        learn_more_url="https://learn.microsoft.com/azure/aks/cluster-autoscaler",
+        # Clusters with node auto-provisioning (AKS Automatic) don't use per-pool autoscaling.
+        query="""
+resources
+| where type =~ 'microsoft.containerservice/managedclusters'
+| where tostring(properties.nodeProvisioningProfile.mode) !~ 'Auto'
+| mv-expand pool = properties.agentPoolProfiles
+| where coalesce(tobool(pool.enableAutoScaling), false) == false
+| summarize poolsWithoutAutoscaler = make_list(tostring(pool.name)), nodes = sum(toint(pool['count'])) by id, name
+""",
+    ),
+    Rule(
+        id="WAF-PERF-005",
+        pillar=Pillar.PERFORMANCE,
+        severity=Severity.LOW,
+        resource_type="microsoft.network/networkinterfaces",
+        title="VM network interface has accelerated networking disabled",
+        recommendation="Accelerated networking bypasses the host's virtual switch, lowering latency, jitter, and CPU "
+        "use. Deallocate the VM and enable it on its network interfaces if the VM size supports it.",
+        learn_more_url="https://learn.microsoft.com/azure/virtual-network/accelerated-networking-overview",
+        # Reported on the VM. A-series, B-series v1, and Basic sizes don't support accelerated networking.
+        query="""
+resources
+| where type =~ 'microsoft.network/networkinterfaces'
+| where coalesce(tobool(properties.enableAcceleratedNetworking), false) == false and isnotempty(properties.virtualMachine.id)
+| project nic = name, vmId = tolower(tostring(properties.virtualMachine.id))
+| join kind=inner (
+    resources
+    | where type =~ 'microsoft.compute/virtualmachines'
+    | extend vmSize = tostring(properties.hardwareProfile.vmSize)
+    | where vmSize !startswith 'Basic_' and vmSize !startswith 'Standard_A' and not(vmSize matches regex @'(?i)^Standard_B[0-9]+[a-z]*$')
+    | project vmId = tolower(id), id, name, vmSize
+) on vmId
+| summarize nics = make_list(nic) by id, name, vmSize
+""",
+    ),
+    Rule(
+        id="WAF-PERF-006",
+        pillar=Pillar.PERFORMANCE,
+        severity=Severity.MEDIUM,
+        resource_type="microsoft.cache/redis",
+        title="Azure Cache for Redis uses the Basic tier",
+        recommendation="Basic caches run on a single node with no replica and no SLA, and their performance is "
+        "variable. Move production caches to Standard or Premium (or Azure Managed Redis) for a replica, failover, "
+        "and higher throughput; this also improves reliability.",
+        learn_more_url="https://learn.microsoft.com/azure/azure-cache-for-redis/cache-overview#service-tiers",
+        query="""
+resources
+| where type =~ 'microsoft.cache/redis'
+| extend tier = tostring(coalesce(properties.sku.name, sku.name))
+| where tier =~ 'Basic'
+| project id, name, tier, size = strcat(tostring(coalesce(properties.sku.family, sku.family)), tostring(coalesce(properties.sku.capacity, sku.capacity)))
+""",
+    ),
+    Rule(
+        id="WAF-PERF-007",
+        pillar=Pillar.PERFORMANCE,
+        severity=Severity.MEDIUM,
+        resource_type="microsoft.network/applicationgateways",
+        title="Application Gateway uses the retired v1 SKU",
+        recommendation="Application Gateway v1 (Standard and WAF tiers) is retired, has limited fixed-instance scaling, "
+        "and lacks newer features. Migrate to Standard_v2 or WAF_v2 with autoscaling and zone redundancy.",
+        learn_more_url="https://learn.microsoft.com/azure/application-gateway/migrate-v1-v2",
+        query="""
+resources
+| where type =~ 'microsoft.network/applicationgateways'
+| where tostring(properties.sku.tier) in~ ('Standard', 'WAF')
+| project id, name, sku = tostring(properties.sku.name), tier = tostring(properties.sku.tier), instances = toint(properties.sku.capacity)
+""",
+    ),
 )
 
 RULES_BY_ID = {rule.id: rule for rule in RULES}
@@ -155,7 +289,8 @@ async def collect(arm: ArmClient, ctx: ScanContext) -> CollectorOutput:
             failures.append(f"{rule.id}: {result}")
         else:
             findings.extend(result)
-    notes = f"Ran {len(selected) - len(failures)}/{len(selected)} custom rules."
+    notes = f"Ran {len(selected) - len(failures)}/{len(selected)} custom rules"
+    notes += f" ({', '.join(rule.id for rule in selected)})." if selected else "."
     if failures:
         notes += f" Failed: {'; '.join(failures)[:300]}"
     return CollectorOutput(findings, notes)

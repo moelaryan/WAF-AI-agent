@@ -12,11 +12,14 @@ from typing import Any, TypeVar
 
 from azure.core.credentials import TokenCredential
 
+from .access import resolve_management_groups
 from .arm import ArmClient
 from .collectors import CollectorOutput, ScanContext, advisor, aprl, cost, defender, metrics, rules
+from .collectors import topology as topology_collector
 from .collectors.inventory import Inventory, collect_inventory, in_regions
 from .dedupe import find_duplicate
 from .models import PILLAR_ORDER, SEVERITY_RANK, CollectorStatus, Finding, Pillar, ScanResult, Source
+from .topology import link_related
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -76,8 +79,9 @@ def merge_findings(
         if finding.source == Source.RULES and any(a.pillar == finding.pillar for a in same_resource):
             continue
         # Utilization backs up Advisor's rightsizing (Cost or Performance) on the same resource rather than
-        # repeating it; other utilization findings, such as storage nearly full, stand on their own.
+        # repeating it; other utilization findings, such as storage nearly full or throttling, stand on their own.
         if (finding.source == Source.METRICS and finding.pillar in (Pillar.COST, Pillar.PERFORMANCE)
+                and finding.rule_id.endswith(("-LOW", "-HIGH"))
                 and (primary := next((a for a in same_resource if a.pillar == finding.pillar), None))):
             primary.evidence["utilization"] = finding.evidence.get("utilization")
             primary.evidence.setdefault("also_reported_by", []).append(f"{finding.source.value} {finding.rule_id}")
@@ -118,9 +122,12 @@ async def run_scan(
     arm: ArmClient | None = None,
     previous: ScanResult | None = None,
     regions: list[str] | None = None,
+    management_group_ids: list[str] | None = None,
 ) -> ScanResult:
-    """Scan the subscriptions; when regions are given, keep only resources in them (plus global ones)."""
-    if not subscription_ids:
+    """Scan the subscriptions, plus every enabled subscription under the management groups; when regions are
+    given, keep only resources in them (plus global ones)."""
+    management_group_ids = list(management_group_ids or [])
+    if not subscription_ids and not management_group_ids:
         raise ValueError("No subscription IDs configured to scan.")
     region_set = {r.strip().lower() for r in regions or [] if r.strip()}
     started_at = datetime.now(timezone.utc)
@@ -131,21 +138,37 @@ async def run_scan(
 
             credential = DefaultAzureCredential()
         arm = ArmClient(credential)
+    scope_note = ""
     try:
+        if management_group_ids:
+            by_group, failures = await resolve_management_groups(arm, management_group_ids)
+            from_groups = [s for subs in by_group.values() for s in subs]
+            subscription_ids = list(dict.fromkeys([s.lower() for s in subscription_ids] + from_groups))
+            scope_note = f"{len(set(from_groups))} subscription(s) from management group(s) {', '.join(by_group) or 'none'}."
+            if failures:
+                scope_note += f" Couldn't resolve: {'; '.join(failures)[:300]}"
+            if not subscription_ids:
+                raise ValueError(f"The management groups contain no subscriptions the scanner can read. {scope_note}".strip())
         inventory_status, inventory = await _timed("Resource inventory", lambda: collect_inventory(arm, subscription_ids))
+        if scope_note:
+            inventory_status.notes = " ".join(filter(None, [inventory_status.notes, scope_note]))
         full_inventory = inventory or Inventory()
         inventory = full_inventory.filtered(region_set)
         context = ScanContext(subscription_ids=subscription_ids, resource_types=inventory.resource_types)
         results = await asyncio.gather(
             *(_timed(name, lambda c=collect: c(arm, context)) for name, collect in FINDING_COLLECTORS.items()),
             _timed("Azure Cost Management", lambda: cost.collect(arm, subscription_ids)),
+            _timed("Application topology", lambda: topology_collector.collect(
+                arm, subscription_ids, full_inventory.locations, region_set, resource_types=full_inventory.resource_types)),
         )
     finally:
         if owns_client:
             await arm.aclose()
 
-    *finding_results, (cost_status, cost_data) = results
+    *finding_results, (cost_status, cost_data), (topology_status, topology_output) = results
     outputs = [output for _, output in finding_results if output is not None]
+    if topology_output is not None:
+        outputs.append(topology_output)
     if cost_data is not None:
         cost_status.notes = f"{cost_data.summary.currency} {cost_data.summary.total:,.2f} over {cost.LOOKBACK_DAYS} days"
         if cost_data.failed:
@@ -160,6 +183,7 @@ async def run_scan(
     findings = merge_findings(
         outputs, costs, cost_data.summary.currency if cost_data else None, inventory.locations, region_set
     )
+    link_related(findings)
     if region_set and cost_data is not None:
         cost_status.notes += " Spend totals cover whole subscriptions; per-resource costs are limited to the selected regions."
     # Keep regions only for resources the scan reports on, so stored scans stay small.
@@ -170,6 +194,7 @@ async def run_scan(
         started_at=started_at,
         completed_at=completed_at,
         subscription_ids=subscription_ids,
+        management_group_ids=management_group_ids,
         regions=sorted(region_set),
         resource_count=sum(inventory.resource_types.values()),
         resource_types=inventory.resource_types,
@@ -180,6 +205,7 @@ async def run_scan(
         resource_costs={rid: round(c, 2) for rid, c in costs.items()},
         resource_locations={rid: loc for rid, loc in inventory.locations.items() if rid in located and loc},
         findings=findings,
-        collectors=[inventory_status, *(status for status, _ in finding_results), cost_status],
+        collectors=[inventory_status, *(status for status, _ in finding_results), topology_status, cost_status],
         cost=cost_data.summary if cost_data else None,
+        topology=(topology_output.stored or {}) if topology_output is not None else {},
     )

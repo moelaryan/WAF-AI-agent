@@ -23,10 +23,10 @@ from pydantic import BaseModel, Field, ValidationError
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.routing import Route
 
-from waf.access import check_access, scope_report
+from waf.access import check_access, check_management_group, scope_report
 from waf.applications import build_index, discover
 from waf.arm import ArmClient
-from waf.config import scan_scope
+from waf.config import scan_scope, scope_management_groups
 from waf.iac import (
     BASELINES,
     MAX_UPLOAD_BYTES,
@@ -44,6 +44,7 @@ from waf.iac import (
     review_summary,
     validate_references,
 )
+from waf.lenses import get_lens, list_lenses
 from waf.models import ScanResult
 from waf.prioritize import application_report, architecture_insights, build_groups, rank_recommendations, score_group
 from waf.profile import Profile, ScanScope
@@ -51,6 +52,7 @@ from waf.scanner import run_scan
 from waf.store import Store, create_store
 from waf.summary import build_summary, compact
 from waf.themes import theme_for
+from waf.topology import topology_view
 from waf.tracking import Status, TrackingRecord, set_status, status_of, summarize as tracking_summary, visible_findings
 
 from agent_client import AgentClient, AgentError
@@ -227,14 +229,24 @@ async def summary() -> dict[str, Any]:
 @app.get("/api/recommendations")
 async def recommendations(
     pillar: str | None = None, application: str | None = None, theme: str | None = None, quick_wins: bool = False,
-    include_suppressed: bool = False,
+    include_suppressed: bool = False, lens: str | None = None,
 ) -> dict[str, Any]:
+    try:
+        workload_lens = get_lens(lens)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     scan, tracking = await visible_scan(include_suppressed)
     profile = await state.store.load_profile()
     items = rank_recommendations(scan, profile, pillar=pillar or None, application=application or None,
-                                 theme=theme or None, quick_wins_only=quick_wins, tracking=tracking)
+                                 theme=theme or None, quick_wins_only=quick_wins, tracking=tracking, lens=workload_lens)
     hidden = len((await require_scan()).findings) - len(scan.findings)
-    return {"items": items, "scan_id": scan.scan_id, "hidden_findings": hidden}
+    return {"items": items, "scan_id": scan.scan_id, "hidden_findings": hidden,
+            "lens": workload_lens.describe() if workload_lens else None}
+
+
+@app.get("/api/lenses")
+async def lenses() -> list[dict[str, Any]]:
+    return list_lenses()
 
 
 @app.get("/api/recommendations/detail")
@@ -287,6 +299,16 @@ async def architecture() -> list[dict[str, Any]]:
     return architecture_insights(scan, await state.store.load_profile())
 
 
+@app.get("/api/topology")
+async def topology(application: str | None = None, network: bool = True, detail: bool = True) -> dict[str, Any]:
+    scan, tracking = await visible_scan()
+    try:
+        return topology_view(scan, await state.store.load_profile(), application or None, include_network=network,
+                             detail=detail, tracking=tracking)
+    except KeyError:
+        raise HTTPException(404, f"No application named {application!r}.") from None
+
+
 @app.get("/api/profile")
 async def get_profile() -> dict[str, Any]:
     profile = await state.store.load_profile()
@@ -317,9 +339,10 @@ async def put_profile(payload: dict[str, Any]) -> dict[str, Any]:
     return {"profile": profile.model_dump(mode="json")}
 
 
-async def _scan(subscriptions: list[str], regions: list[str]) -> None:
+async def _scan(subscriptions: list[str], regions: list[str], management_groups: list[str] | None = None) -> None:
     try:
-        result = await run_scan(subscriptions, credential=_credential(), previous=await latest_scan(), regions=regions)
+        result = await run_scan(subscriptions, credential=_credential(), previous=await latest_scan(), regions=regions,
+                                management_group_ids=management_groups)
         await state.store.save_scan_and_reconcile(result)
         state.latest = result
         state.scan_status = {"running": False, "scan_id": result.scan_id, "finished_at": result.completed_at.isoformat(),
@@ -334,14 +357,16 @@ async def start_scan() -> dict[str, Any]:
     if state.scan_status.get("running"):
         return state.scan_status
     try:
-        subscriptions, regions = scan_scope(await state.store.load_profile())
+        profile = await state.store.load_profile()
+        subscriptions, regions = scan_scope(profile)
     except ValueError as exc:
         raise HTTPException(500, str(exc)) from exc
-    if not subscriptions:
+    management_groups = scope_management_groups(profile)
+    if not subscriptions and not management_groups:
         raise HTTPException(400, "No subscriptions are selected. Choose them under Scan scope on Goals & apps, or set WAF_SUBSCRIPTION_IDS.")
     state.scan_status = {"running": True, "started_at": datetime.now(timezone.utc).isoformat(),
-                         "subscriptions": len(subscriptions), "regions": regions}
-    state.scan_task = asyncio.create_task(_scan(subscriptions, regions))
+                         "subscriptions": len(subscriptions), "management_groups": management_groups, "regions": regions}
+    state.scan_task = asyncio.create_task(_scan(subscriptions, regions, management_groups))
     return state.scan_status
 
 
@@ -357,14 +382,14 @@ async def get_scope() -> dict[str, Any]:
         raise HTTPException(500, str(exc)) from exc
     try:
         async with ArmClient(_credential()) as arm:
-            report = await scope_report(arm, [s.lower() for s in effective], principals())
+            report = await scope_report(arm, [s.lower() for s in effective], principals(), scope_management_groups(profile))
     except Exception as exc:
         logger.exception("scope check failed")
         raise HTTPException(502, f"Couldn't list subscriptions with the dashboard's identity: {str(exc)[:300]}") from exc
     scan = await latest_scan()
     return {
         **report,
-        "using_default": not profile.scope.subscription_ids,
+        "using_default": not profile.scope.subscription_ids and not profile.scope.management_group_ids,
         "regions": regions,
         "available_regions": [{"region": r, "resources": n} for r, n in sorted((scan.region_counts if scan else {}).items(), key=lambda x: -x[1])],
         "principals": principals(),
@@ -373,6 +398,20 @@ async def get_scope() -> dict[str, Any]:
 
 class SubscriptionCheck(BaseModel):
     subscription_id: str = Field(pattern=r"^[0-9a-fA-F-]{36}$")
+
+
+class ManagementGroupCheck(BaseModel):
+    management_group_id: str = Field(pattern=r"^[A-Za-z0-9\-_.()]{1,90}$")
+
+
+@app.post("/api/scope/check-management-group")
+async def check_management_group_scope(body: ManagementGroupCheck) -> dict[str, Any]:
+    try:
+        async with ArmClient(_credential()) as arm:
+            return await check_management_group(arm, body.management_group_id, principals())
+    except Exception as exc:
+        logger.exception("management group check failed")
+        raise HTTPException(502, f"Couldn't check the management group with the dashboard's identity: {str(exc)[:300]}") from exc
 
 
 @app.post("/api/scope/check")
@@ -612,6 +651,7 @@ async def list_iac_reviews() -> dict[str, Any]:
     running = [{"review_id": review_id, **status} for review_id, status in state.iac_status.items()
                if status.get("status") == "running" and review_id not in stored_ids]
     return {"reviews": running + stored, "baselines": BASELINES, "terraform_baselines": TERRAFORM_BASELINES,
+            "lenses": list_lenses(),
             "languages": analyzer_status(), "available": available, "unavailable_reason": reason or None}
 
 
