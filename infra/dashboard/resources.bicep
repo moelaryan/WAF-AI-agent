@@ -367,7 +367,10 @@ resource auth 'Microsoft.App/containerApps/authConfigs@2024-03-01' = if (!empty(
             // Client apps whose access tokens are accepted: the dashboard itself, Azure CLI (local
             // development), and the hosted agent's identity. Principals further limit who may call.
             allowedApplications: filter([ authClientId, azureCliAppId, vscodeAppId, agentClientId ], id => !empty(id))
-            allowedPrincipals: { identities: union(allowedPrincipals, teamUsers), groups: teamGroups }
+            // An empty groups list makes the sign-in callback fail (HTTP 500), so send it only when groups are configured.
+            allowedPrincipals: empty(teamGroups)
+              ? { identities: union(allowedPrincipals, teamUsers) }
+              : { identities: union(allowedPrincipals, teamUsers), groups: teamGroups }
           }
         }
       }
