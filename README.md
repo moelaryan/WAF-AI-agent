@@ -4,7 +4,9 @@ An AI agent that reviews your Azure environment against the five pillars of the 
 
 It runs as a [hosted agent on Microsoft Foundry Agent Service](https://learn.microsoft.com/azure/foundry/agents/concepts/hosted-agents), built with [Microsoft Agent Framework](https://github.com/microsoft/agent-framework), with a web dashboard on Azure Container Apps.
 
-> **Status:** Milestone 7. Environment scans with Azure Monitor utilization, a scan scope you choose with access checks, ranked recommendations, goal and application editing, remediation tabs, status tracking verified by each scan, chat, daily scans, and pre-deployment IaC review for Bicep, ARM, and Terraform, with Foundry tracing, batch and continuous evaluation, and a [demo script](docs/demo-script.md).
+> **Disclaimer:** This is a community prototype, not a Microsoft product or service. It isn't supported under any Microsoft support program or service-level agreement, and it's provided "as is" under the [MIT License](LICENSE), without warranty of any kind. You deploy it into your own Azure subscription and tenant, where it runs and stores its data; you're responsible for its configuration, access, security, and cost. AI-generated recommendations can be wrong: review them before acting (see [Responsible AI](#responsible-ai)). To report a security issue, see [SECURITY.md](SECURITY.md).
+
+> **Status:** Milestone 9. Environment scans of subscriptions and management groups with Azure Monitor utilization and application topology, ranked recommendations with workload lenses, goal and application editing, remediation tabs, status tracking verified by each scan, chat, daily scans, pre-deployment IaC review for Bicep, ARM, and Terraform, a remote MCP server for GitHub Copilot, and one-command deployment with `azd up`, with Foundry tracing, batch and continuous evaluation, and a [demo script](docs/demo-script.md).
 
 ## Architecture
 
